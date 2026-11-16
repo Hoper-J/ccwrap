@@ -1,11 +1,11 @@
 # The workflows pin actions to commit SHAs (tags are mutable, and the release
-# workflow holds NPM_TOKEN + id-token:write). A SHA pin is safe no matter how
-# stale it gets — it names one audited commit and can't be moved under us — so
-# "keeping pins fresh" is not itself a security need; the only bumps that
-# genuinely matter are security fixes (which arrive via Dependabot SECURITY
-# updates, independent of this file) and the occasional forced compatibility
-# bump. So this config stays low-noise:
-#   - monthly, not weekly;
+# workflow holds NPM_TOKEN + id-token:write). A SHA pin can't be moved under
+# us, so a stale pin is no supply-chain risk by itself. A fix in the action's
+# own code is another matter: Dependabot raises security alerts only for
+# actions referenced by version tag, not by SHA, so the PR this file asks for
+# is the one prompt that a pinned action has a newer release, security fixes
+# included. It stays low-noise:
+#   - quarterly;
 #   - all actions grouped into ONE PR instead of one-per-action;
 #   - major bumps are NOT auto-PR'd — they can break a secrets-holding release
 #     job and need manual review, so we take them by hand.
@@ -14,7 +14,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: quarterly
     groups:
       actions:
         patterns:
