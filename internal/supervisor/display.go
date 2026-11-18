@@ -277,6 +277,11 @@ func recordClass(rec model.RequestRecord) string {
 	if rec.Synthetic {
 		return "synthetic"
 	}
+	// Another program's request, forwarded as it came (otherprogram.go): its
+	// own class, so it is told apart from the session's gateway requests.
+	if rec.OtherProgram {
+		return "other-program"
+	}
 	// Telemetry capture MITMs the allowlisted host and records the row with the
 	// INNER request method (POST), not CONNECT — so classify by exact-host
 	// FIRST, before the CONNECT check. Without this, a captured telemetry POST

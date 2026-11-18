@@ -84,6 +84,8 @@ func TestSessionProxyRoutesAndOverridesAuth(t *testing.T) {
 	}}
 	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages?x=1", strings.NewReader(`{"model":"claude-sonnet-4-6","messages":[]}`))
 	req.Header.Set("Content-Type", "application/json")
+	// Claude Code's request: its credential is the one ccwrap replaces.
+	req.Header.Set("User-Agent", claudeCodeUA)
 	req.Header.Set("Authorization", "Bearer should-be-removed")
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -1667,6 +1669,7 @@ func TestRequestHeadersCapturedWithCredentialsMasked(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"x"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Anthropic-Version", "2023-06-01")
+	req.Header.Set("User-Agent", claudeCodeUA)
 	req.Header.Set("Authorization", "Bearer sk-CAPTURESECRET")
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -2364,6 +2367,7 @@ func TestActivityMasksCredentialsByDefault(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"x"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", claudeCodeUA)
 	req.Header.Set("Authorization", "Bearer sk-RECENTSECRET")
 	resp, err := hc.Do(req)
 	if err != nil {

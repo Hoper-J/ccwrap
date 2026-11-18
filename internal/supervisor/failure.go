@@ -34,6 +34,10 @@ type failureContext struct {
 	// base is what is wrong with the route's base URL, when ccwrap can
 	// tell from the URL (preflight.CheckBaseURL).
 	base *preflight.BaseURLProblem
+	// otherProgram marks a request that is not Claude Code's (otherprogram.go):
+	// it counts toward no session issue, and ccwrap's hints, which are about
+	// the session's route and Claude Code, do not apply to it.
+	otherProgram bool
 }
 
 // upstreamFailure builds the Failure for an upstream error response from
@@ -74,6 +78,9 @@ func maskFailureBody(body []byte, unmask bool) string {
 // failureIssue is the session issue an upstream error status counts toward.
 // Its order decides what failureHint explains when several apply.
 func failureIssue(fc failureContext) string {
+	if fc.otherProgram {
+		return ""
+	}
 	switch status := fc.status; {
 	case fc.base != nil && (status == http.StatusNotFound || (fc.base.OpenAI && status == http.StatusMethodNotAllowed)):
 		return model.IssueBaseURL
@@ -89,6 +96,9 @@ func failureIssue(fc failureContext) string {
 
 // failureHint is ccwrap's one-line suggestion for a failed request.
 func failureHint(fc failureContext, f *model.RequestFailure) string {
+	if fc.otherProgram {
+		return ""
+	}
 	target := fc.aliasTarget
 	if target == "" {
 		target = "<model>"
@@ -223,6 +233,12 @@ func newFailureTap(ap *posture, aliasCtx *modelalias.Context, unmask bool) *fail
 		t.fc.unmapped = aliasCtx.Unmapped && !t.fc.firstParty
 	}
 	return t
+}
+
+// newOtherProgramFailureTap is the tap for another program's request: it
+// keeps the upstream's error, with no hint and no session issue.
+func newOtherProgramFailureTap(unmask bool) *failureTap {
+	return &failureTap{unmask: unmask, fc: failureContext{otherProgram: true}}
 }
 
 // stamp copies the model view and the failure onto the record.

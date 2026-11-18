@@ -28,6 +28,8 @@ func TestShortMethodLabel(t *testing.T) {
 		{model.RequestRecord{Method: "POST"}, "POST"},
 		{model.RequestRecord{Method: "GET", Synthetic: true}, "SYNTH GET"},
 		{model.RequestRecord{Synthetic: true}, "SYNTH"},
+		{model.RequestRecord{Method: "POST", OtherProgram: true}, "OTHER POST"},
+		{model.RequestRecord{OtherProgram: true}, "OTHER"},
 		{model.RequestRecord{}, "REQUEST"},
 	}
 	for _, tc := range cases {

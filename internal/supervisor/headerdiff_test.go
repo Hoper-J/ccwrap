@@ -69,6 +69,7 @@ func TestForwardedRequestRecordsHeaderChanges(t *testing.T) {
 	}
 	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"x"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", claudeCodeUA)
 	req.Header.Set("Authorization", "Bearer placeholder")
 	resp, err := hc.Do(req)
 	if err != nil {

@@ -1,10 +1,11 @@
 // Activity: the session's requests, errors and trace, newest first, behind
-// filter tabs. A forwarded request opens into its inspector: the failure,
-// the request headers by role, the captured bodies.
+// filter tabs. A forwarded request — the session's, or another program's —
+// opens into its inspector: the failure, the request headers by role, the
+// captured bodies.
 
 import { h, show } from '../dom.js';
 import { clock } from '../fmt.js';
-import { FILTERS, activityRow, counts, visibleEntries, defaultFilter, addRecord, headerSummary } from './model.js';
+import { shownFilters, activityRow, counts, visibleEntries, defaultFilter, addRecord, headerSummary } from './model.js';
 import { bodyDrawer, requestBodyDrawer, responseView, jsonView } from './bodies.js';
 
 const PAGE = 50;
@@ -54,7 +55,7 @@ export function createActivity(container, deps) {
 
   function drawTabs() {
     const c = counts(act);
-    show(tabs, FILTERS.map((f) => h('button', {
+    show(tabs, shownFilters(c, filter).map((f) => h('button', {
       type: 'button', role: 'tab', class: 'filter-btn' + (f.key === filter ? ' on' : ''), id: 'act-tab-' + f.key,
       'data-filter': f.key, 'aria-selected': String(f.key === filter), 'aria-controls': 'act-panel',
       tabindex: f.key === filter ? '0' : '-1', onclick: () => select(f.key, false),
@@ -89,7 +90,7 @@ export function createActivity(container, deps) {
   }
 
   function rowEl(row, k) {
-    const expandable = !!(row.forwarded || row.telemetry);
+    const expandable = !!(row.inspect || row.telemetry);
     const summary = h('div', {
       class: 'act-sum', role: expandable ? 'button' : null, tabindex: expandable ? '0' : null,
       'aria-expanded': expandable ? String(open.has(k)) : null,

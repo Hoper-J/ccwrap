@@ -493,3 +493,85 @@ console.log(JSON.stringify([
 		t.Fatalf("got  %s\nwant %s", strings.TrimSpace(out), want)
 	}
 }
+
+// Another program's request is its own kind of row: it says what it is, opens
+// into the same inspector as a forwarded request without being highlighted
+// as one of the session's gateway requests, and has a filter tab only while
+// there is one to show.
+func TestSessionActivityOtherProgramRows(t *testing.T) {
+	out := runModule(t, `
+import { activityRow, counts, shownFilters, defaultFilter, visibleEntries } from '$JS/session/model.js';
+const deny = new Set(['authorization', 'x-api-key']);
+const other = {
+  timestamp: '2026-11-18T10:00:00Z', class: 'other-program', other_program: true, method: 'POST', path: '/v1/messages', status_code: 401, latency_ms: 30,
+  stream_state: 'http', logical_target_host: 'api.anthropic.com', actual_upstream_host: 'api.anthropic.com',
+  request_headers: { 'X-Api-Key': ['sk-own'], 'User-Agent': ['curl/8.7.1'] }, upstream_headers: { changes: [] },
+  body_ref: { id: 'b1' },
+  failure: { source: 'upstream', type: 'authentication_error', message: 'invalid x-api-key' },
+};
+const own = { timestamp: '2026-11-18T10:00:01Z', class: 'forwarded-api', method: 'POST', path: '/v1/messages', status_code: 200, active_profile_name: 'gateway',
+  request_headers: { 'User-Agent': ['claude-cli/2.1.321 (external, cli)'] } };
+const row = activityRow(other, 'other-program', { deny, unmask: false });
+const act = { requests: [own, other], errors: [], trace: [] };
+const c = counts(act);
+console.log(JSON.stringify({
+  row: { label: row.label, note: row.note, forwarded: row.forwarded, inspect: row.inspect, profile: row.profile, bodyId: row.bodyId,
+    hasHeaders: !!row.headers, compared: row.headersCompared, failure: row.failure ? row.failure.head : '', right: row.right },
+  ownRow: (({ forwarded, inspect, note }) => ({ forwarded, inspect, note: note || '' }))(activityRow(own, 'forwarded-api', { deny, unmask: false })),
+  counts: c,
+  tabsWith: shownFilters(c, 'forwarded-api').map((f) => f.key),
+  tabsWithout: shownFilters(counts({ requests: [own], errors: [], trace: [] }), 'forwarded-api').map((f) => f.key),
+  tabsSelected: shownFilters({}, 'other-program').map((f) => f.key),
+  defaultTab: defaultFilter(act),
+  onlyOther: defaultFilter({ requests: [other], errors: [], trace: [] }),
+  filtered: visibleEntries(act, 'other-program', 50).map(([r, cls]) => cls),
+  forwardedOnly: visibleEntries(act, 'forwarded-api', 50).length,
+}));
+`)
+	var got struct {
+		Row struct {
+			Label, Note, Profile, BodyID, Failure, Right string
+			Forwarded, Inspect, HasHeaders, Compared     bool
+		}
+		OwnRow struct {
+			Forwarded, Inspect bool
+			Note               string
+		}
+		Counts                              map[string]int
+		TabsWith, TabsWithout, TabsSelected []string
+		DefaultTab, OnlyOther               string
+		Filtered                            []string
+		ForwardedOnly                       int
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%s: %v", out, err)
+	}
+	r := got.Row
+	if r.Label != "other-program" || !strings.Contains(r.Note, "another program's request") || r.Forwarded || !r.Inspect || r.Profile != "" {
+		t.Errorf("row must say it is another program's and not be a gateway row: %+v", r)
+	}
+	if r.BodyID != "b1" || !r.HasHeaders || !r.Compared || r.Failure != "upstream returned 401 · authentication_error" || !strings.HasSuffix(r.Right, "api.anthropic.com") {
+		t.Errorf("row must open into the forwarded-request inspector: %+v", r)
+	}
+	if o := got.OwnRow; !o.Forwarded || !o.Inspect || o.Note != "" {
+		t.Errorf("the session's own row is unchanged: %+v", o)
+	}
+	if got.Counts["other-program"] != 1 || got.Counts["forwarded-api"] != 1 || got.Counts["all"] != 2 {
+		t.Errorf("counts = %v", got.Counts)
+	}
+	if strings.Join(got.TabsWith, ",") != "all,forwarded-api,other-program,synthetic,tunnel,telemetry,error,trace" {
+		t.Errorf("tabs with such a request = %v", got.TabsWith)
+	}
+	if strings.Join(got.TabsWithout, ",") != "all,forwarded-api,synthetic,tunnel,telemetry,error,trace" {
+		t.Errorf("tabs without one = %v", got.TabsWithout)
+	}
+	if !strings.Contains(strings.Join(got.TabsSelected, ","), "other-program") {
+		t.Errorf("the selected tab stays even when empty: %v", got.TabsSelected)
+	}
+	if got.DefaultTab != "forwarded-api" || got.OnlyOther != "all" {
+		t.Errorf("default tab = %q, with only another program's requests %q", got.DefaultTab, got.OnlyOther)
+	}
+	if strings.Join(got.Filtered, ",") != "other-program" || got.ForwardedOnly != 1 {
+		t.Errorf("filters must keep the two kinds apart: %v, forwarded-api shows %d", got.Filtered, got.ForwardedOnly)
+	}
+}

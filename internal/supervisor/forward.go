@@ -24,6 +24,10 @@ type forwardTarget struct {
 	// applyAuth is set for Anthropic API hosts: ccwrap rewrites model
 	// aliases and applies its upstream headers and auth override.
 	applyAuth bool
+	// otherProgram is set for a request another program sent with its own
+	// credential (otherprogram.go). It goes upstream as it came, and it
+	// counts toward nothing the session tracks about Claude Code.
+	otherProgram bool
 	// url builds the upstream URL from the inbound request URL.
 	url func(in *url.URL) *url.URL
 	// hello is the MITM connection's ClientHello shape, mirrored upstream on
@@ -56,15 +60,38 @@ func (sp *sessionProxy) refuseUnroutable(w http.ResponseWriter, logicalHost, err
 	http.Error(w, err.Error(), http.StatusBadGateway)
 }
 
+// requestBodyCapBytes bounds the request bodies ccwrap captures. It is the
+// largest body the model-alias rewrite accepts, so any request the rewrite
+// handles can also be captured. A var (not const) so tests can lower it.
+var requestBodyCapBytes = modelalias.MaxRewriteBytes
+
+// capturableRequestBody reports whether r's body can be captured without
+// changing how the request is forwarded. Capturing reads the whole body
+// before any of it goes upstream, so it is kept to bodies that declare their
+// length and stay within requestBodyCapBytes. A streamed body, or a larger
+// one, goes upstream as it arrives and is not captured: holding it would stall
+// an upload that is still being produced, and take memory in proportion to
+// its size.
+func capturableRequestBody(r *http.Request) bool {
+	return r.Body != nil && r.Body != http.NoBody && r.ContentLength > 0 && r.ContentLength <= requestBodyCapBytes
+}
+
 // teeRequestBody reads r.Body, restores it for the forward, and spills a
-// copy to the session body store.
+// copy to the session body store. Callers ask capturableRequestBody first, so
+// what is read here has a declared, bounded length.
 //
 // Best-effort, faithfulness-first: it returns a ref only when the full body
 // was read. On a read error the (partial) body is still forwarded unchanged,
 // but it is NOT spilled — the inspector must never show a silently-truncated
 // body as complete. Disk-write failure is handled separately (endpoint 404).
 func (sp *sessionProxy) teeRequestBody(r *http.Request, logicalHost string) *model.RequestBodyRef {
-	b, rerr := io.ReadAll(r.Body)
+	// The length is declared, so the buffer is sized once instead of grown
+	// into: reading a large body then takes its size in memory, not several
+	// times it.
+	size := min(max(r.ContentLength, 0), requestBodyCapBytes)
+	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
+	_, rerr := buf.ReadFrom(r.Body)
+	b := buf.Bytes()
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(b))
 	r.ContentLength = int64(len(b))
@@ -93,7 +120,7 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 	// Capture tap. MUST be BEFORE modelalias.RewriteRequest below: the
 	// rewrite consumes/replaces r.Body, so a post-rewrite tap sees nothing.
 	var bodyRef *model.RequestBodyRef
-	if ap.l.captureBodies && r.Body != nil {
+	if ap.l.captureBodies && capturableRequestBody(r) {
 		bodyRef = sp.teeRequestBody(r, t.logicalHost)
 	}
 	var aliasCtx *modelalias.Context
@@ -145,8 +172,11 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 	// body; if a future feature mutates pr.Out.Body we must move the tap.
 	// Skip when modelalias did not actually change the body (Rewritten=false)
 	// — there's no second view to capture and disk would carry a duplicate.
+	// It accompanies the client's view only: without that one (capture off,
+	// or a body capturableRequestBody turned down) there is nothing to
+	// compare the upstream view with.
 	var upstreamBodyRef *model.RequestBodyRef
-	if ap.l.captureBodies && aliasCtx != nil && aliasCtx.Rewritten && r.Body != nil {
+	if bodyRef != nil && aliasCtx != nil && aliasCtx.Rewritten && capturableRequestBody(r) {
 		upstreamBodyRef = sp.teeRequestBody(r, t.logicalHost)
 	}
 	// Native-TLS uses a SEPARATE upstream transport (its own cache) so the
@@ -164,7 +194,12 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 	// What the Rewrite hook did to the headers: set there, read by the
 	// record below (Rewrite runs inside ServeHTTP).
 	var upstreamHeaders *model.HeaderDiff
-	tap := newFailureTap(ap, aliasCtx, sp.supervisor.unmaskCredentials)
+	var tap *failureTap
+	if t.otherProgram {
+		tap = newOtherProgramFailureTap(sp.supervisor.unmaskCredentials)
+	} else {
+		tap = newFailureTap(ap, aliasCtx, sp.supervisor.unmaskCredentials)
+	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     upstreamTr,
 		FlushInterval: -1,
@@ -189,6 +224,9 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 			if t.applyAuth {
 				upstreamheaders.Apply(pr.Out.Header, copyUpstreamHeaders(ap.r.upstreamHeaders.Headers))
 				applyAuthOverride(pr.Out.Header, ap.r.overrideAuth)
+			}
+			if t.otherProgram {
+				stripPlaceholderCredential(pr.Out.Header, sp.session.authPlaceholder)
 			}
 			upstreamHeaders = upstreamHeaderChanges(pr.In.Header, pr.Out.Header)
 		},
@@ -232,16 +270,22 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			summary := err.Error()
 			errClass := classifyUpstreamError(err, "upstream_unreachable")
-			tap.noUpstream(summary, routeSuggestion(errClass), issueForError(errClass, t.upstreamHost))
-			sp.supervisor.recordError(sp.session.public.ID, model.ErrorRecord{
-				Timestamp:       time.Now(),
-				SessionID:       sp.session.public.ID,
-				Severity:        "error",
-				ErrorClass:      errClass,
-				Summary:         summary,
-				UpstreamHost:    t.upstreamHost,
-				SuggestedAction: routeSuggestion(errClass),
-			})
+			if t.otherProgram {
+				// The request row says what happened; the session's errors
+				// and issues are about Claude Code's requests.
+				tap.noUpstream(summary, routeSuggestion(errClass), "")
+			} else {
+				tap.noUpstream(summary, routeSuggestion(errClass), issueForError(errClass, t.upstreamHost))
+				sp.supervisor.recordError(sp.session.public.ID, model.ErrorRecord{
+					Timestamp:       time.Now(),
+					SessionID:       sp.session.public.ID,
+					Severity:        "error",
+					ErrorClass:      errClass,
+					Summary:         summary,
+					UpstreamHost:    t.upstreamHost,
+					SuggestedAction: routeSuggestion(errClass),
+				})
+			}
 			sp.supervisor.recordTrace(sp.session.public.ID, model.TraceRecord{
 				Timestamp: time.Now(),
 				SessionID: sp.session.public.ID,
@@ -255,7 +299,9 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 	rw := newCaptureResponseWriter(w)
 	aborted := serveAbortable(proxy, rw, withWireOrder(r, t.wireOrder))
 	latency := time.Since(start)
-	sp.session.noteHelloUse(t.hello, t.logicalHost, r.Method, r.URL.Path)
+	if !t.otherProgram {
+		sp.session.noteHelloUse(t.hello, t.logicalHost, r.Method, r.URL.Path)
+	}
 	var helloKey string
 	if t.hello != nil {
 		helloKey = t.hello.key
@@ -264,6 +310,7 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 		Timestamp:          start,
 		SessionID:          sp.session.public.ID,
 		Method:             r.Method,
+		OtherProgram:       t.otherProgram,
 		ClientHelloKey:     helloKey,
 		LogicalTargetHost:  t.logicalHost,
 		ActualUpstreamHost: t.upstreamHost,
@@ -285,6 +332,10 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 		// recorded against the posture it ran on, not the latest posture.
 		ActiveProfileName:     ap.r.profileName,
 		ActiveProfileProvider: ap.r.profileProvider,
+	}
+	if t.otherProgram {
+		// No profile served it.
+		record.ActiveProfileName, record.ActiveProfileProvider = "", ""
 	}
 	tap.stamp(&record)
 	sp.supervisor.recordRequest(sp.session.public.ID, record)

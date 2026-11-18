@@ -388,7 +388,14 @@ func (sp *sessionProxy) handleForwardProxyRequest(w http.ResponseWriter, r *http
 	if testHookAfterApCapture != nil {
 		testHookAfterApCapture()
 	}
-	if logicalHost := forwardRequestLogicalHost(r); sp.handleThirdPartySyntheticOrBlock(w, r, logicalHost, start, ap) {
+	requestHost := forwardRequestLogicalHost(r)
+	// Another program's request leaves the session's route before any of it
+	// applies (otherprogram.go).
+	if sp.otherProgramRequest(r, requestHost) {
+		sp.forwardOtherProgram(w, r, ap, start, requestHost, nil, nil)
+		return
+	}
+	if sp.handleThirdPartySyntheticOrBlock(w, r, requestHost, start, ap) {
 		return
 	}
 	target, logicalHost, actualUpstreamHost, applyAuth, errClass, err := sp.resolveForwardTarget(r, ap)
@@ -1024,6 +1031,16 @@ func (sp *sessionProxy) mitmHandler(logicalHost string) http.Handler {
 		if testHookAfterApCapture != nil {
 			testHookAfterApCapture()
 		}
+		hello := helloStackFrom(r.Context())
+		if !ap.l.nativeTLS {
+			hello = nil
+		}
+		// Another program's request leaves the session's route before any of
+		// it applies (otherprogram.go).
+		if sp.otherProgramRequest(r, logicalHost) {
+			sp.forwardOtherProgram(w, r, ap, start, logicalHost, hello, clientOrder)
+			return
+		}
 		if sp.handleThirdPartySyntheticOrBlock(w, r, logicalHost, start, ap) {
 			return
 		}
@@ -1049,10 +1066,6 @@ func (sp *sessionProxy) mitmHandler(logicalHost string) http.Handler {
 		// forwarding paths.
 		if sp.maybeRefuseAuthMissing(w, r, ap, applyAuth, logicalHost, start) {
 			return
-		}
-		hello := helloStackFrom(r.Context())
-		if !ap.l.nativeTLS {
-			hello = nil
 		}
 		baseForRequest := cloneURL(base)
 		sp.forwardToUpstream(w, r, ap, start, forwardTarget{

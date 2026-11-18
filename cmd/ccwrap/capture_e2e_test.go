@@ -162,6 +162,47 @@ func TestRunCaptureLoop_ExactPathBeatsCountTokens(t *testing.T) {
 	}
 }
 
+// Capture is of what Claude Code sends. A command it ran may reach the same
+// path with a key of its own, before Claude Code's request or after; that
+// record is never the capture, by any of the matchers.
+func TestRunCaptureLoop_SkipsOtherProgramRequests(t *testing.T) {
+	srv := &recentServer{
+		records: []model.RequestRecord{
+			{Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com", StatusCode: 200, OtherProgram: true,
+				BodyRef: &model.RequestBodyRef{ID: "other"}, ResponseBodyRef: &model.RequestBodyRef{ID: "otherr"}},
+			{Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com", StatusCode: 200,
+				BodyRef: &model.RequestBodyRef{ID: "req1"}, ResponseBodyRef: &model.RequestBodyRef{ID: "resp1"}},
+		},
+		bodies: map[string][]byte{
+			"other":  []byte(`{"model":"a-program-s-own"}`),
+			"otherr": []byte(`{"ok":true}`),
+			"req1":   []byte(`{"model":"claude-x"}`),
+			"resp1":  []byte("event: message_start\ndata: {}\n\n"),
+		},
+	}
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	opts := captureOpts{Response: true, Host: "api.anthropic.com", Path: "/v1/messages"}
+	res, _, err := runCaptureLoop(urlSource(ts.URL), opts, time.Now().Add(2*time.Second), nil)
+	if err != nil {
+		t.Fatalf("runCaptureLoop: %v", err)
+	}
+	b, _ := json.Marshal(res.Request.Body)
+	if !strings.Contains(string(b), `"model":"claude-x"`) {
+		t.Fatalf("captured another program's request: %s", b)
+	}
+
+	other := srv.records[0]
+	if matchesRecord(other, opts) || matchesRequestOnly(other, opts) || matchesRequestPath(other, opts) {
+		t.Fatalf("no matcher may take another program's request")
+	}
+	own := srv.records[1]
+	if !matchesRecord(own, opts) || !matchesRequestOnly(own, opts) || !matchesRequestPath(own, opts) {
+		t.Fatalf("Claude Code's request must still match")
+	}
+}
+
 func TestRunCaptureLoop_SyntheticReturnsPromptlyWithFlag(t *testing.T) {
 	srv := &recentServer{
 		records: []model.RequestRecord{

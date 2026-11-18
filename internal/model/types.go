@@ -488,6 +488,11 @@ type RequestRecord struct {
 	// ModelUnmapped marks a Claude model sent as-is to a third-party route
 	// whose aliases map other models but not this one.
 	ModelUnmapped bool `json:"model_unmapped,omitempty"`
+	// OtherProgram marks a request to an Anthropic API host that another
+	// program sent with its own credential — a command Claude Code ran,
+	// say. ccwrap forwards it to the host it named as it came: the session's
+	// route, credential and model aliases are for Claude Code's requests.
+	OtherProgram bool `json:"other_program,omitempty"`
 	// Failure explains a request that ended with an error status. Recorded
 	// whether or not body capture is on.
 	Failure *RequestFailure `json:"failure,omitempty"`
@@ -540,8 +545,9 @@ type RequestFailure struct {
 // RequestBodyRef is the in-ring reference to a request body spilled to a
 // per-session file. The 250-ring carries only this, never the bytes.
 // Truncated is set true on the telemetry-capture path when a captured body
-// exceeds telemetryBodyCapBytes and is stored truncated; the (uncapped)
-// request-body path leaves it false.
+// exceeds telemetryBodyCapBytes and is stored truncated; the request-body
+// path leaves it false, since a request body over its cap is not captured at
+// all.
 type RequestBodyRef struct {
 	ID         string    `json:"id"`
 	Size       int64     `json:"size"`
@@ -565,9 +571,10 @@ func (r RequestRecord) MethodLabel() string {
 }
 
 // ModelRequest reports a request Claude Code sent for a model turn: POST
-// /v1/messages, not one ccwrap answered itself.
+// /v1/messages, not one ccwrap answered itself and not another program's.
+// The session's failure count, issues and Health follow these requests only.
 func (r RequestRecord) ModelRequest() bool {
-	if r.Synthetic || !strings.EqualFold(r.Method, http.MethodPost) {
+	if r.Synthetic || r.OtherProgram || !strings.EqualFold(r.Method, http.MethodPost) {
 		return false
 	}
 	path, _, _ := strings.Cut(r.Path, "?")

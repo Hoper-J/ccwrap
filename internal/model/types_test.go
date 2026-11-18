@@ -82,3 +82,26 @@ func TestRelaunchClassConstants(t *testing.T) {
 	var rc RelaunchClass = RelaunchLive
 	_ = rc
 }
+
+// Another program's request is not one of the session's model requests: a
+// record so marked counts toward neither the failure count nor the issues,
+// and the marker stays off the wire for every other record.
+func TestOtherProgramRecordIsNotAModelRequest(t *testing.T) {
+	own := RequestRecord{Method: "POST", Path: "/v1/messages?beta=true", StatusCode: 401}
+	if !own.ModelRequest() || !own.FailedModelRequest() {
+		t.Fatalf("Claude Code's failed /v1/messages must count: %+v", own)
+	}
+	other := own
+	other.OtherProgram = true
+	if other.ModelRequest() || other.FailedModelRequest() {
+		t.Fatalf("another program's /v1/messages must not count: %+v", other)
+	}
+	b, _ := json.Marshal(own)
+	if strings.Contains(string(b), "other_program") {
+		t.Fatalf("OtherProgram=false must be omitted: %s", b)
+	}
+	b, _ = json.Marshal(other)
+	if !strings.Contains(string(b), `"other_program":true`) {
+		t.Fatalf("OtherProgram=true must serialize as other_program:true: %s", b)
+	}
+}

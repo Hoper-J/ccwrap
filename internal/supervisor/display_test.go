@@ -215,6 +215,9 @@ func TestRecordClassAndPartition(t *testing.T) {
 		{model.RequestRecord{Method: "GET", LogicalTargetHost: "http-intake.logs.us5.datadoghq.com"}, "telemetry"},
 		// A genuine forwarded-api request (Anthropic API host) is unaffected.
 		{model.RequestRecord{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com"}, "forwarded-api"},
+		// The same request from another program is its own class, so the
+		// session's gateway requests are not mixed with it.
+		{model.RequestRecord{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com", OtherProgram: true}, "other-program"},
 		// Non-telemetry CONNECT stays as 'tunnel' (regression guard — the
 		// telemetry classifier must NOT swallow genuine blind tunnels).
 		{model.RequestRecord{Method: http.MethodConnect, LogicalTargetHost: "github.com"}, "tunnel"},

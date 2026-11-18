@@ -80,6 +80,11 @@ type LaunchContext struct {
 	CaptureTelemetry bool
 	NativeTLS        bool
 	NativeTLSHello   []byte
+	// AuthPlaceholder is the credential the launcher gives Claude Code when
+	// the route's credential is ccwrap's ("" when Claude Code keeps its own
+	// login). It is how the session proxy tells Claude Code's requests from
+	// those of a program with a credential of its own (otherprogram.go).
+	AuthPlaceholder string
 }
 
 // lookupEnv returns the value for key in a []string of "KEY=VALUE" entries
@@ -157,6 +162,11 @@ type sessionState struct {
 	// updateQueued is set while a coalesced session_updated is pending
 	// (queueSessionUpdate).
 	updateQueued atomic.Bool
+	// authPlaceholder is the placeholder credential this session's Claude
+	// Code was launched with (LaunchContext.AuthPlaceholder), "" when it
+	// keeps its own login. Set at creation and never changed: a Switch
+	// replaces the Posture, not Claude Code's environment.
+	authPlaceholder string
 }
 
 // sessionUpdateDelay coalesces the session_updated events that requests
@@ -664,6 +674,9 @@ func (s *Supervisor) createSession(req model.SessionCreateRequest) (model.Sessio
 		id = newID()
 	}
 	sess := &sessionState{}
+	if lc := s.launchCtx; lc != nil {
+		sess.authPlaceholder = lc.AuthPlaceholder
+	}
 	// Install a safe-zero posture before anything else
 	// publishes, so any request hitting the hot path between createSession
 	// and the first publish observes a zero-valued (non-nil) snapshot —

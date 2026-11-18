@@ -3,8 +3,12 @@ package supervisor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -294,4 +298,200 @@ func TestEvictBodyFilesDeletesResponseBodyRef(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("eviction did not reclaim the response body (orphan = the bug)")
+}
+
+// smallFS stands in for a filesystem with room for capacity bytes of bodies —
+// a runtime directory on a small tmpfs, a nearly full disk. A write that does
+// not fit keeps what did, as tmpfs does, and fails with "no space left on
+// device".
+type smallFS struct {
+	dir      string
+	capacity int64
+	failed   int // writes that ran out of space
+}
+
+func (f *smallFS) writeFile(name string, data []byte, perm os.FileMode) error {
+	var used int64
+	entries, _ := os.ReadDir(f.dir)
+	for _, e := range entries {
+		if filepath.Join(f.dir, e.Name()) == name {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			used += info.Size()
+		}
+	}
+	if room := f.capacity - used; int64(len(data)) > room {
+		if room < 0 {
+			room = 0
+		}
+		f.failed++
+		_ = os.WriteFile(name, data[:room], perm)
+		return &os.PathError{Op: "write", Path: name, Err: syscall.ENOSPC}
+	}
+	return os.WriteFile(name, data, perm)
+}
+
+// putAged stores payload under id, waits for the write, and gives the file
+// the age-th second as its time, so that the order bodies were stored in is
+// the order of their file times whatever the filesystem's clock resolution.
+func putAged(t *testing.T, st *bodyStore, id string, payload []byte, age int) {
+	t.Helper()
+	st.put(id, payload)
+	st.wg.Wait()
+	path := filepath.Join(st.bodiesDir(), id+".json")
+	if _, err := os.Stat(path); err != nil {
+		return // not stored; the caller asserts what it expects
+	}
+	when := time.Unix(1_700_000_000+int64(age), 0)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedBodies lists what the store holds: the ids it can load, and any file
+// in bodies/ that is not a body.
+func storedBodies(t *testing.T, st *bodyStore) (ids []string, strays []string) {
+	t.Helper()
+	entries, err := os.ReadDir(st.bodiesDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok {
+			if _, err := st.load(id); err == nil {
+				ids = append(ids, id)
+			}
+			continue
+		}
+		strays = append(strays, e.Name())
+	}
+	sort.Strings(ids)
+	return ids, strays
+}
+
+// The filesystem, not the budget, can be what a session's bodies run out of.
+// The store then makes room the way the budget would, oldest first, and keeps
+// the body it was given: what the inspector shows is the latest traffic. It
+// also learns how much the filesystem holds, so that the bodies after that one
+// fit at the first attempt instead of filling the filesystem before failing.
+func TestBodyStoreKeepsTheNewestWhenTheFilesystemRunsOut(t *testing.T) {
+	st := newBodyStore(t.TempDir(), 1<<30)
+	fs := &smallFS{dir: st.bodiesDir(), capacity: 30}
+	st.writeFile = fs.writeFile
+	ten := func(c string) []byte { return []byte(strings.Repeat(c, 10)) }
+	putAged(t, st, "b0", ten("0"), 0)
+	putAged(t, st, "b1", ten("1"), 1)
+	putAged(t, st, "b2", ten("2"), 2)
+	if ids, _ := storedBodies(t, st); strings.Join(ids, ",") != "b0,b1,b2" || fs.failed != 0 {
+		t.Fatalf("three bodies fill the filesystem: %v (failed writes %d)", ids, fs.failed)
+	}
+
+	// The fourth does not fit. Room is made for it and for the next one.
+	putAged(t, st, "b3", ten("3"), 3)
+	ids, strays := storedBodies(t, st)
+	if strings.Join(ids, ",") != "b2,b3" {
+		t.Fatalf("the oldest bodies make room for the newest, got %v", ids)
+	}
+	if len(strays) != 0 {
+		t.Fatalf("a failed write must leave nothing behind, found %v", strays)
+	}
+	if got, err := st.load("b3"); err != nil || string(got) != "3333333333" {
+		t.Fatalf("the newest body is stored whole: %q %v", got, err)
+	}
+
+	// From here on the store stays within what the filesystem holds: no
+	// write runs out of space again, and the newest two are the ones kept.
+	putAged(t, st, "b4", ten("4"), 4)
+	putAged(t, st, "b5", ten("5"), 5)
+	if ids, strays := storedBodies(t, st); strings.Join(ids, ",") != "b4,b5" || len(strays) != 0 {
+		t.Fatalf("stored bodies = %v (strays %v), want the newest two", ids, strays)
+	}
+	if fs.failed != 1 {
+		t.Fatalf("%d writes ran out of space, want only the first one that did not fit", fs.failed)
+	}
+
+	// A larger body takes as many of the oldest as it needs.
+	putAged(t, st, "b6", []byte(strings.Repeat("6", 15)), 6)
+	if ids, strays := storedBodies(t, st); strings.Join(ids, ",") != "b6" || len(strays) != 0 {
+		t.Fatalf("a 15-byte body where two of ten were kept leaves only itself, got %v (strays %v)", ids, strays)
+	}
+}
+
+// The body that did not fit is kept even when it is most of what the
+// filesystem holds: the budget the store learns is never less than that body.
+func TestBodyStoreKeepsABodyThatIsMostOfTheFilesystem(t *testing.T) {
+	st := newBodyStore(t.TempDir(), 1<<30)
+	fs := &smallFS{dir: st.bodiesDir(), capacity: 14}
+	st.writeFile = fs.writeFile
+	putAged(t, st, "b0", []byte("000000"), 0)
+	putAged(t, st, "b1", []byte("111111"), 1)
+	putAged(t, st, "big", []byte("2222222222"), 2)
+	if ids, strays := storedBodies(t, st); strings.Join(ids, ",") != "big" || len(strays) != 0 {
+		t.Fatalf("stored bodies = %v (strays %v), want the body that did not fit", ids, strays)
+	}
+	if got, err := st.load("big"); err != nil || string(got) != "2222222222" {
+		t.Fatalf("it is stored whole: %q %v", got, err)
+	}
+}
+
+// A body that could not fit even with every stored body gone costs nothing:
+// the ones the store has stay.
+func TestBodyStoreKeepsWhatItHasWhenABodyCannotFit(t *testing.T) {
+	st := newBodyStore(t.TempDir(), 1<<30)
+	st.writeFile = (&smallFS{dir: st.bodiesDir(), capacity: 30}).writeFile
+	for i, c := range []string{"0", "1", "2"} {
+		putAged(t, st, "b"+c, []byte(strings.Repeat(c, 10)), i)
+	}
+	putAged(t, st, "huge", []byte(strings.Repeat("h", 31)), 3)
+	ids, strays := storedBodies(t, st)
+	if strings.Join(ids, ",") != "b0,b1,b2" {
+		t.Fatalf("a body the filesystem cannot hold must not cost the stored ones, got %v", ids)
+	}
+	if len(strays) != 0 {
+		t.Fatalf("a failed write must leave nothing behind, found %v", strays)
+	}
+}
+
+// Only running out of space is answered by making room. A write that fails
+// for another reason would fail again: nothing is dropped for it.
+func TestBodyStoreDropsNothingWhenAWriteFailsForAnotherReason(t *testing.T) {
+	st := newBodyStore(t.TempDir(), 1<<30)
+	putAged(t, st, "b0", []byte("0000000000"), 0)
+	putAged(t, st, "b1", []byte("1111111111"), 1)
+	st.writeFile = func(name string, data []byte, perm os.FileMode) error {
+		_ = os.WriteFile(name, data[:3], perm)
+		return &os.PathError{Op: "write", Path: name, Err: syscall.EIO}
+	}
+	putAged(t, st, "b2", []byte("2222222222"), 2)
+	ids, strays := storedBodies(t, st)
+	if strings.Join(ids, ",") != "b0,b1" {
+		t.Fatalf("stored bodies after a failed write: %v", ids)
+	}
+	if len(strays) != 0 {
+		t.Fatalf("a failed write must leave nothing behind, found %v", strays)
+	}
+}
+
+func TestIsNoSpace(t *testing.T) {
+	full := &os.PathError{Op: "write", Path: "bodies/x.json.tmp", Err: syscall.ENOSPC}
+	for name, err := range map[string]error{
+		"errno":      syscall.ENOSPC,
+		"path error": full,
+		"wrapped":    fmt.Errorf("store body: %w", full),
+	} {
+		if !isNoSpace(err) {
+			t.Errorf("%s: a full filesystem must be recognised: %v", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"nil":        nil,
+		"i/o":        &os.PathError{Op: "write", Path: "x", Err: syscall.EIO},
+		"permission": os.ErrPermission,
+		"not exist":  os.ErrNotExist,
+	} {
+		if isNoSpace(err) {
+			t.Errorf("%s is not a full filesystem: %v", name, err)
+		}
+	}
 }
