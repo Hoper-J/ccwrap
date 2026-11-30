@@ -17,16 +17,23 @@ import (
 // bodyStore spills captured request bodies to <dir>/bodies/<id>.json
 // (0600, dir 0700) via an async writer so the proxy forward never blocks
 // on disk. The 250-ring keeps only model.RequestBodyRef.
+//
+// It keeps the latest bodies: past budgetBytes the oldest are deleted, and
+// when the filesystem runs out before the budget does, the oldest make room
+// the same way and the budget comes down to what the filesystem holds.
 type bodyStore struct {
 	dir         string // == per-session RuntimeDir
-	budgetBytes int64
+	budgetBytes int64  // lowered by makeRoomLocked on a small filesystem; guarded by mu
 	mu          sync.Mutex
 	wg          sync.WaitGroup
 	closed      bool // terminal; set by removeAll under s.mu, never reset
+	// writeFile is os.WriteFile; tests stand in a filesystem that runs out
+	// of space.
+	writeFile func(name string, data []byte, perm os.FileMode) error
 }
 
 func newBodyStore(dir string, budgetBytes int64) *bodyStore {
-	return &bodyStore{dir: dir, budgetBytes: budgetBytes}
+	return &bodyStore{dir: dir, budgetBytes: budgetBytes, writeFile: os.WriteFile}
 }
 
 func (s *bodyStore) bodiesDir() string { return filepath.Join(s.dir, "bodies") }
@@ -66,8 +73,21 @@ func (s *bodyStore) put(id string, payload []byte) *model.RequestBodyRef {
 		// by enforceBudgetLocked (.json-only) and wiped by removeAll's RemoveAll.
 		final := filepath.Join(s.bodiesDir(), id+".json")
 		tmp := final + ".tmp"
-		if err := os.WriteFile(tmp, buf, 0o600); err != nil {
-			return // write-failed: ref stays, endpoint will 404
+		if err := s.writeFile(tmp, buf, 0o600); err != nil {
+			// A failed write can leave part of the body behind; whatever
+			// happens next, that goes.
+			_ = os.Remove(tmp)
+			// Out of space means the filesystem, not the budget, is the
+			// limit here (a runtime directory on a small tmpfs, a nearly
+			// full disk). Make room as the budget would, oldest first, so
+			// the store keeps the latest bodies, and try once more.
+			if !isNoSpace(err) || !s.makeRoomLocked(int64(len(buf))) {
+				return // write-failed: ref stays, endpoint will 404
+			}
+			if err := s.writeFile(tmp, buf, 0o600); err != nil {
+				_ = os.Remove(tmp)
+				return // write-failed: ref stays, endpoint will 404
+			}
 		}
 		if err := os.Rename(tmp, final); err != nil {
 			_ = os.Remove(tmp) // don't leave a stray .tmp on rename failure
@@ -130,23 +150,68 @@ func (s *bodyStore) removeAll() {
 	_ = os.RemoveAll(s.bodiesDir())
 }
 
+// bodyFile is one stored body.
+type bodyFile struct {
+	path string
+	size int64
+	mod  time.Time
+}
+
 // enforceBudgetLocked deletes oldest files until under budget.
 // Caller holds s.mu.
 func (s *bodyStore) enforceBudgetLocked() {
 	if s.budgetBytes <= 0 {
 		return
 	}
+	files, total := s.bodyFilesLocked()
+	for _, f := range files {
+		if total <= s.budgetBytes {
+			break
+		}
+		_ = os.Remove(f.path)
+		total -= f.size
+	}
+}
+
+// makeRoomLocked answers a write that ran out of space: it deletes the oldest
+// bodies until at least need bytes are freed, and reports whether it did. When
+// everything stored would not free that much it deletes nothing: a body the
+// filesystem cannot hold is not worth the ones it does.
+//
+// It also takes the lesson. What was stored when the filesystem ran out is
+// more than it leaves room for, so from here on the budget is that much less
+// the body that did not fit, and never less than that body; enforceBudgetLocked
+// brings the store down to it once the body is written. The next body of its
+// size then fits at the first attempt, where it would otherwise fill the
+// filesystem before failing, and the rest of the directory keeps that much
+// room. Caller holds s.mu.
+func (s *bodyStore) makeRoomLocked(need int64) bool {
+	files, total := s.bodyFilesLocked()
+	if total < need {
+		return false
+	}
+	if learned := max(total-need, need); s.budgetBytes <= 0 || learned < s.budgetBytes {
+		s.budgetBytes = learned
+	}
+	var freed int64
+	for _, f := range files {
+		if freed >= need {
+			break
+		}
+		if err := os.Remove(f.path); err == nil {
+			freed += f.size
+		}
+	}
+	return freed >= need
+}
+
+// bodyFilesLocked lists the stored bodies, oldest first, and their total
+// size. Caller holds s.mu.
+func (s *bodyStore) bodyFilesLocked() (files []bodyFile, total int64) {
 	entries, err := os.ReadDir(s.bodiesDir())
 	if err != nil {
-		return
+		return nil, 0
 	}
-	type fi struct {
-		path string
-		size int64
-		mod  time.Time
-	}
-	var files []fi
-	var total int64
 	for _, e := range entries {
 		// Budget accounting & eviction cover ONLY <id>.json body files.
 		// put is the sole writer and only ever emits *.json, so this is a
@@ -161,15 +226,9 @@ func (s *bodyStore) enforceBudgetLocked() {
 		if err != nil {
 			continue
 		}
-		files = append(files, fi{filepath.Join(s.bodiesDir(), e.Name()), info.Size(), info.ModTime()})
+		files = append(files, bodyFile{filepath.Join(s.bodiesDir(), e.Name()), info.Size(), info.ModTime()})
 		total += info.Size()
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
-	for _, f := range files {
-		if total <= s.budgetBytes {
-			break
-		}
-		_ = os.Remove(f.path)
-		total -= f.size
-	}
+	return files, total
 }

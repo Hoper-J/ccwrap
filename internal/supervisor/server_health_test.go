@@ -111,9 +111,10 @@ func TestRecordRequest_HealsToOK(t *testing.T) {
 	sess.mu.RUnlock()
 
 	sv.recordRequest(sess.public.ID, model.RequestRecord{
-		SessionID: sess.public.ID,
-		Method:    "POST",
-		Path:      "/v1/messages",
+		SessionID:         sess.public.ID,
+		Method:            "POST",
+		LogicalTargetHost: "api.anthropic.com",
+		Path:              "/v1/messages",
 	})
 
 	sess.mu.RLock()

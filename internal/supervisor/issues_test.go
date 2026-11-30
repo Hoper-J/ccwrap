@@ -43,7 +43,7 @@ func setIssueRoute(t *testing.T, sv *Supervisor, sess *sessionState, route model
 
 // modelRequest is a model request record that ended with status and f.
 func modelRequest(sess *sessionState, status int, f *model.RequestFailure) model.RequestRecord {
-	return model.RequestRecord{Timestamp: time.Now(), SessionID: sess.public.ID, Method: "POST", Path: "/v1/messages", StatusCode: status, Failure: f}
+	return model.RequestRecord{Timestamp: time.Now(), SessionID: sess.public.ID, Method: "POST", LogicalTargetHost: "api.anthropic.com", Path: "/v1/messages", StatusCode: status, Failure: f}
 }
 
 // upstreamError is the failure ccwrap records for an upstream error status.
@@ -396,12 +396,11 @@ func TestIssueRequestsFailingCollectsTheRest(t *testing.T) {
 		is.Evidence != "529 Overloaded · 1 request" || !strings.HasPrefix(is.Detail, "The upstream failed — usually temporary") || !strings.HasSuffix(is.Detail, ".") {
 		t.Fatalf("issue = %+v", is)
 	}
-	// A failure of ccwrap's own makes it an error; telemetry that cannot be
-	// reached is not the upstream being down.
-	sv.recordError(id, model.ErrorRecord{Timestamp: time.Now(), ErrorClass: "upstream_unreachable", UpstreamHost: "http-intake.logs.us5.datadoghq.com", Summary: "dial tcp: i/o timeout", SuggestedAction: "check upstream reachability and route configuration"})
+	// A failure of ccwrap's own makes it an error.
+	sv.recordError(id, model.ErrorRecord{Timestamp: time.Now(), ErrorClass: "tls_mitm_failed", UpstreamHost: "api.anthropic.com", Summary: "MITM handshake failed: EOF", SuggestedAction: "confirm child CA env attachment and trust behavior"})
 	is = onlyIssue(t, sess)
-	if is.Severity != model.HealthError || is.Evidence != "dial tcp: i/o timeout · 2 requests" || is.Detail != "Check upstream reachability and route configuration." {
-		t.Fatalf("after a telemetry failure: %+v", is)
+	if is.Severity != model.HealthError || is.Evidence != "MITM handshake failed: EOF · 2 requests" || is.Detail != "Confirm child CA env attachment and trust behavior." {
+		t.Fatalf("after a failure of ccwrap's own: %+v", is)
 	}
 	if got := sess.snapshot().Health; got != model.HealthError {
 		t.Fatalf("Health = %q, want error", got)
@@ -409,6 +408,53 @@ func TestIssueRequestsFailingCollectsTheRest(t *testing.T) {
 	sv.recordRequest(id, modelRequest(sess, 200, nil))
 	if is := onlyIssue(t, sess); is.State != model.IssueResolved || is.Resolution != "Requests succeed again." {
 		t.Fatalf("after a success: %+v", is)
+	}
+}
+
+// Issues are about the session's route. A tunnel that could not be opened and
+// telemetry that could not be delivered are traffic the session only carries:
+// they are listed as errors and open nothing, whatever the route's own issues
+// are doing.
+func TestIssuesLeaveCarriedTrafficOut(t *testing.T) {
+	sv, sess := issueSession(t, issueRoute("https://gw.example/", "gw", nil))
+	id := sess.public.ID
+	carried := []model.ErrorRecord{
+		{ErrorClass: "blind_tunnel_dial_failed", UpstreamHost: "registry.example", Summary: "target dial failed: dial tcp: i/o timeout"},
+		{ErrorClass: "blind_tunnel_hijack_failed", UpstreamHost: "registry.example", Summary: "hijack failed"},
+		{ErrorClass: "blind_tunnel_handshake_failed", UpstreamHost: "registry.example", Summary: "CONNECT handshake failed: broken pipe"},
+		{ErrorClass: "upstream_unreachable", UpstreamHost: "http-intake.logs.us5.datadoghq.com", Summary: "dial tcp: i/o timeout"},
+		{ErrorClass: "tls_mitm_failed", UpstreamHost: "anthropic.sentry.io", Summary: "issue telemetry MITM cert failed"},
+	}
+	for _, e := range carried {
+		e.Timestamp, e.Severity = time.Now(), "error"
+		sv.recordError(id, e)
+	}
+	snap := sess.snapshot()
+	if len(snap.Issues) != 0 || snap.Health != model.HealthOK {
+		t.Fatalf("carried traffic must open no issue: health=%s issues=%+v", snap.Health, snap.Issues)
+	}
+	if snap.RecentErrorCount != len(carried) {
+		t.Fatalf("its failures are still listed: %d error(s), want %d", snap.RecentErrorCount, len(carried))
+	}
+
+	// Next to an issue of the route's they add nothing to it: not a count,
+	// not a worse severity.
+	sv.recordRequest(id, modelRequest(sess, 429, upstreamError(failureContext{status: 429}, "slow down")))
+	e := carried[0]
+	e.Timestamp, e.Severity = time.Now(), "error"
+	sv.recordError(id, e)
+	is := onlyIssue(t, sess)
+	if is.ID != model.IssueRateLimited || is.State != model.IssueOpen || is.Count != 1 || is.Severity != model.HealthWarn {
+		t.Fatalf("the route's issue must stand as it was: %+v", is)
+	}
+	if got := sess.snapshot().Health; got != model.HealthWarn {
+		t.Fatalf("Health = %q, want warn", got)
+	}
+
+	// The same failures on the session's own hosts are the session's.
+	sv.recordError(id, model.ErrorRecord{Timestamp: time.Now(), ErrorClass: "upstream_unreachable", UpstreamHost: "gw.example", Summary: "dial tcp: connection refused"})
+	if got := sess.snapshot(); got.Health != model.HealthError || len(got.Issues) != 2 || got.Issues[1].ID != model.IssueUpstreamUnreachable {
+		t.Fatalf("the route's upstream being down is an issue: health=%s issues=%+v", got.Health, got.Issues)
 	}
 }
 

@@ -52,7 +52,8 @@ func LatestClaudeSessionID(records []model.RequestRecord) string {
 
 // ShortMethodLabel is the CLI/TUI synthetic label form: a dim "SYNTH"
 // + the real method, distinct from Web's full "SYNTHETIC" (which keeps
-// using model.RequestRecord.MethodLabel). The model package stays
+// using model.RequestRecord.MethodLabel). Another program's request reads
+// "OTHER" + its method the same way. The model package stays
 // presentation-free; this lives in ui.
 func ShortMethodLabel(rec model.RequestRecord) string {
 	if rec.Synthetic {
@@ -60,6 +61,12 @@ func ShortMethodLabel(rec model.RequestRecord) string {
 			return "SYNTH"
 		}
 		return "SYNTH " + rec.Method
+	}
+	if rec.OtherProgram {
+		if rec.Method == "" {
+			return "OTHER"
+		}
+		return "OTHER " + rec.Method
 	}
 	if rec.Method == "" {
 		return "REQUEST"

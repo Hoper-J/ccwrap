@@ -293,9 +293,10 @@ func pathWithoutQuery(p string) string {
 // as /v1/messages/count_tokens is still NOT a match. A synthetic record (e.g.
 // ccwrap auth-missing 502) satisfies it immediately so the caller never hangs.
 // Otherwise it needs the request body (always) and, unless --no-response, the
-// response body to have spilled.
+// response body to have spilled. Capture is of what Claude Code sends: a
+// request another program sent through the session never matches.
 func matchesRecord(rec model.RequestRecord, opts captureOpts) bool {
-	if pathWithoutQuery(rec.Path) != pathWithoutQuery(opts.Path) {
+	if rec.OtherProgram || pathWithoutQuery(rec.Path) != pathWithoutQuery(opts.Path) {
 		return false
 	}
 	if opts.Host != "" && rec.LogicalTargetHost != opts.Host {
@@ -317,7 +318,7 @@ func matchesRecord(rec model.RequestRecord, opts captureOpts) bool {
 // or without a spilled body: enough for --tls-only, which reads only the
 // record's ClientHelloKey.
 func matchesRequestPath(rec model.RequestRecord, opts captureOpts) bool {
-	return pathWithoutQuery(rec.Path) == pathWithoutQuery(opts.Path) && (opts.Host == "" || rec.LogicalTargetHost == opts.Host)
+	return !rec.OtherProgram && pathWithoutQuery(rec.Path) == pathWithoutQuery(opts.Path) && (opts.Host == "" || rec.LogicalTargetHost == opts.Host)
 }
 
 // matchesRequestOnly is the relaxed give-up matcher: it requires only that the
@@ -328,7 +329,7 @@ func matchesRequestPath(rec model.RequestRecord, opts captureOpts) bool {
 // mistaken for "no request reached the API". Only consulted on the final poll
 // after the strict matchesRecord never fired.
 func matchesRequestOnly(rec model.RequestRecord, opts captureOpts) bool {
-	if pathWithoutQuery(rec.Path) != pathWithoutQuery(opts.Path) {
+	if rec.OtherProgram || pathWithoutQuery(rec.Path) != pathWithoutQuery(opts.Path) {
 		return false
 	}
 	if opts.Host != "" && rec.LogicalTargetHost != opts.Host {

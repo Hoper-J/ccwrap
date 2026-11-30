@@ -133,11 +133,29 @@ func serveHeads(t *testing.T, ln net.Listener) *headOrigin {
 
 func rawHead(lines ...string) string { return strings.Join(lines, "\r\n") + "\r\n\r\n" }
 
-// routedSession starts a supervisor and one session routed by route.
+// routedSession starts a supervisor and one session routed by route, launched
+// the way a session on Claude Code's own login is: without a placeholder.
 func routedSession(t *testing.T, route model.SessionRouteRequest) (string, *model.Session) {
 	t.Helper()
+	return routedSessionAs(t, route, "")
+}
+
+// gatewaySession is routedSession for a route whose credential is ccwrap's:
+// Claude Code was launched with the placeholder the Claude-side heads carry
+// (claudeHead), so a head with no User-Agent is still the session's own.
+func gatewaySession(t *testing.T, route model.SessionRouteRequest) (string, *model.Session) {
+	t.Helper()
+	return routedSessionAs(t, route, "ccwrap-placeholder")
+}
+
+func routedSessionAs(t *testing.T, route model.SessionRouteRequest, placeholder string) (string, *model.Session) {
+	t.Helper()
 	paths := testutil.ShortAppPaths(t, "w.sock")
-	srv, err := New(paths, 0, nil)
+	var lc *LaunchContext
+	if placeholder != "" {
+		lc = &LaunchContext{AuthPlaceholder: placeholder}
+	}
+	srv, err := New(paths, 0, lc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +273,7 @@ func TestSessionProxyKeepsClientHeaderWireOrderUpstream(t *testing.T) {
 	t.Cleanup(func() { nativeRootsForTest = nil })
 	_, port, _ := net.SplitHostPort(origin.addr)
 	upstream := "https://localhost:" + port
-	caBundle, sess := routedSession(t, xAPIKeyRoute(upstream+"/prefix", model.EgressConfig{Mode: "direct", Source: "test", Summary: "direct"}))
+	caBundle, sess := gatewaySession(t, xAPIKeyRoute(upstream+"/prefix", model.EgressConfig{Mode: "direct", Source: "test", Summary: "direct"}))
 	send := claudeSideClient(t, caBundle, sess)
 	sendOK := func(head, body string) {
 		t.Helper()
@@ -327,7 +345,7 @@ func TestSessionProxyHTTPUpstreamHonorsEgress(t *testing.T) {
 	cl := strconv.Itoa(len(body))
 
 	// gw.egress.test resolves nowhere: only the proxy can deliver it.
-	caBundle, sess := routedSession(t, xAPIKeyRoute("http://gw.egress.test:8080/prefix", egressCfg))
+	caBundle, sess := gatewaySession(t, xAPIKeyRoute("http://gw.egress.test:8080/prefix", egressCfg))
 	if code := claudeSideClient(t, caBundle, sess)(claudeHead("/v1/messages?beta=true", cl), body); code != http.StatusOK {
 		t.Fatalf("status %d through the egress proxy", code)
 	}
@@ -352,7 +370,7 @@ func TestSessionProxyHTTPUpstreamHonorsEgress(t *testing.T) {
 
 	// Loopback upstream: direct, the proxy sees nothing more.
 	local := startPlainHeadSink(t)
-	caBundle, sess = routedSession(t, xAPIKeyRoute("http://"+local.addr, egressCfg))
+	caBundle, sess = gatewaySession(t, xAPIKeyRoute("http://"+local.addr, egressCfg))
 	if code := claudeSideClient(t, caBundle, sess)(claudeHead("/v1/messages?beta=true", cl), body); code != http.StatusOK {
 		t.Fatalf("status %d from the loopback upstream", code)
 	}

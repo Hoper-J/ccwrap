@@ -139,7 +139,7 @@ func messagesClient(t *testing.T, caBundle string, sess *model.Session) func(mod
 		}
 		conn := tls.Client(raw, &tls.Config{ServerName: "api.anthropic.com", RootCAs: pool, NextProtos: []string{"http/1.1"}})
 		body := fmt.Sprintf(`{"model":%q,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, modelID)
-		fmt.Fprintf(conn, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nAuthorization: Bearer placeholder\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		fmt.Fprintf(conn, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nUser-Agent: %s\r\nAuthorization: Bearer placeholder\r\nContent-Length: %d\r\n\r\n%s", claudeCodeUA, len(body), body)
 		resp, err = http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
 			t.Fatal(err)

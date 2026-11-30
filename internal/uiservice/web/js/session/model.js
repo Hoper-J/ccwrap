@@ -2,16 +2,24 @@
 // health word. Ported from the session page's script (web.js), which
 // mirrors the Go first paint; no DOM here.
 
-// Activity filters, in display order.
+// Activity filters, in display order. A filter marked rare has a tab only
+// while it has entries (shownFilters).
 export const FILTERS = [
   { key: 'all', label: 'All' },
   { key: 'forwarded-api', label: 'Forwarded API' },
+  { key: 'other-program', label: 'Other programs', rare: true },
   { key: 'synthetic', label: 'Synthetic' },
   { key: 'tunnel', label: 'Tunnel' },
   { key: 'telemetry', label: 'Telemetry' },
   { key: 'error', label: 'Errors' },
   { key: 'trace', label: 'Trace' },
 ];
+
+// shownFilters is the filters that get a tab: the usual ones, and a rare one
+// while it has entries or is the one selected.
+export function shownFilters(c, selected) {
+  return FILTERS.filter((f) => !f.rare || (c[f.key] || 0) > 0 || f.key === selected);
+}
 
 // RETAIN mirrors the session's retention rings (server.go
 // maxSession{Requests,Errors,Trace}).
@@ -209,9 +217,13 @@ export function activityRow(rec, cls, opts) {
     st: statusTier(rec.status_code),
     mono: true,
     forwarded: cls === 'forwarded-api',
+    // Another program's request opens into the same inspector, but is not
+    // one of the session's gateway requests.
+    inspect: cls === 'forwarded-api' || cls === 'other-program',
     profile: rec.active_profile_name || '',
   };
-  if (cls === 'forwarded-api') {
+  if (cls === 'other-program') row.note = 'another program\'s request, sent with its own credential — not routed through the profile';
+  if (row.inspect) {
     const rh = rec.request_headers;
     const asked = rec.logical_target_host || '';
     const went = rec.actual_upstream_host || asked;
@@ -219,10 +231,11 @@ export function activityRow(rec, cls, opts) {
     if (rh && Object.keys(rh).length) {
       row.headers = headerGroups(rh, opts.deny, opts.unmask, route, rec.upstream_headers);
       row.headersCompared = !!rec.upstream_headers;
+    } else if (!row.note) {
+      if (rec.synthetic) row.note = 'ccwrap-generated, not Claude Code traffic';
+      else if ((rec.method || '') === 'CONNECT') row.note = 'encrypted tunnel — not intercepted; no headers visible';
+      else row.note = 'no headers recorded';
     }
-    else if (rec.synthetic) row.note = 'ccwrap-generated, not Claude Code traffic';
-    else if ((rec.method || '') === 'CONNECT') row.note = 'encrypted tunnel — not intercepted; no headers visible';
-    else row.note = 'no headers recorded';
     row.bodyId = (rec.body_ref && rec.body_ref.id) || '';
     row.upstreamBodyId = (rec.upstream_body_ref && rec.upstream_body_ref.id) || '';
     row.responseBodyId = (rec.response_body_ref && rec.response_body_ref.id) || '';

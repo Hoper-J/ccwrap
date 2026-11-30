@@ -388,7 +388,14 @@ func (sp *sessionProxy) handleForwardProxyRequest(w http.ResponseWriter, r *http
 	if testHookAfterApCapture != nil {
 		testHookAfterApCapture()
 	}
-	if logicalHost := forwardRequestLogicalHost(r); sp.handleThirdPartySyntheticOrBlock(w, r, logicalHost, start, ap) {
+	requestHost := forwardRequestLogicalHost(r)
+	// Another program's request leaves the session's route before any of it
+	// applies (otherprogram.go).
+	if sp.otherProgramRequest(r, requestHost) {
+		sp.forwardOtherProgram(w, r, ap, start, requestHost, nil, nil)
+		return
+	}
+	if sp.handleThirdPartySyntheticOrBlock(w, r, requestHost, start, ap) {
 		return
 	}
 	target, logicalHost, actualUpstreamHost, applyAuth, errClass, err := sp.resolveForwardTarget(r, ap)
@@ -410,6 +417,12 @@ func (sp *sessionProxy) handleForwardProxyRequest(w http.ResponseWriter, r *http
 		Summary:   "forwarding plain HTTP request",
 		Detail:    fmt.Sprintf("%s %s -> %s", r.Method, redactedForwardProxyURL(r.URL), target.Host),
 	})
+	// A host that is not Anthropic's is off the session's route: the request
+	// is only carried (carried.go).
+	if !isAnthropicHost(logicalHost) {
+		sp.forwardCarried(w, r, ap, start, target, logicalHost)
+		return
+	}
 	sp.forwardToUpstream(w, r, ap, start, forwardTarget{
 		logicalHost:  logicalHost,
 		upstreamHost: actualUpstreamHost,
@@ -800,7 +813,7 @@ func (sp *sessionProxy) handleBlindTunnel(w http.ResponseWriter, r *http.Request
 			ErrorClass:      "blind_tunnel_dial_failed",
 			Summary:         fmt.Sprintf("target dial failed: %v", err),
 			UpstreamHost:    logicalHost,
-			SuggestedAction: "check target reachability and egress proxy configuration",
+			SuggestedAction: carriedFailureHint,
 		})
 		sp.supervisor.recordTrace(sessionID, model.TraceRecord{
 			Timestamp: time.Now(),
@@ -1024,6 +1037,16 @@ func (sp *sessionProxy) mitmHandler(logicalHost string) http.Handler {
 		if testHookAfterApCapture != nil {
 			testHookAfterApCapture()
 		}
+		hello := helloStackFrom(r.Context())
+		if !ap.l.nativeTLS {
+			hello = nil
+		}
+		// Another program's request leaves the session's route before any of
+		// it applies (otherprogram.go).
+		if sp.otherProgramRequest(r, logicalHost) {
+			sp.forwardOtherProgram(w, r, ap, start, logicalHost, hello, clientOrder)
+			return
+		}
 		if sp.handleThirdPartySyntheticOrBlock(w, r, logicalHost, start, ap) {
 			return
 		}
@@ -1049,10 +1072,6 @@ func (sp *sessionProxy) mitmHandler(logicalHost string) http.Handler {
 		// forwarding paths.
 		if sp.maybeRefuseAuthMissing(w, r, ap, applyAuth, logicalHost, start) {
 			return
-		}
-		hello := helloStackFrom(r.Context())
-		if !ap.l.nativeTLS {
-			hello = nil
 		}
 		baseForRequest := cloneURL(base)
 		sp.forwardToUpstream(w, r, ap, start, forwardTarget{

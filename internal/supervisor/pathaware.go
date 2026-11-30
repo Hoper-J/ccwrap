@@ -46,8 +46,7 @@ func isAnthropicHost(h string) bool {
 }
 
 func isAnthropicAPIHost(h string) bool {
-	h = normalizeProxyHost(h)
-	return h == "api.anthropic.com" || h == "api-staging.anthropic.com"
+	return model.AnthropicAPIHost(h)
 }
 
 func isThirdPartyRouteClass(class model.RouteClass) bool {

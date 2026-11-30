@@ -193,10 +193,7 @@ func (sp *sessionProxy) drainSupersededTransports(newKey string) {
 // per-request, while the State gate is a separate fail-safe boundary.
 func (sp *sessionProxy) resolveUpstream(logicalHost string, ap *posture) (*url.URL, string, string, error) {
 	logicalHost = normalizeProxyHost(logicalHost)
-	sp.session.mu.RLock()
-	ended := sp.session.public.State == model.StateEnded
-	sp.session.mu.RUnlock()
-	if ended {
+	if sp.sessionEnded() {
 		return nil, logicalHost, "session_ended", fmt.Errorf("session already ended")
 	}
 	if isAnthropicAPIHost(logicalHost) && ap != nil && ap.r.apiBaseURL != nil {
@@ -207,7 +204,26 @@ func (sp *sessionProxy) resolveUpstream(logicalHost string, ap *posture) (*url.U
 	return publicAnthropicURL(logicalHost), logicalHost, "upstream_unreachable", nil
 }
 
+// sessionEnded reports whether the session is over; an ended session forwards
+// nothing.
+func (sp *sessionProxy) sessionEnded() bool {
+	sp.session.mu.RLock()
+	defer sp.session.mu.RUnlock()
+	return sp.session.public.State == model.StateEnded
+}
+
+// testHookPublicAnthropic, when non-nil, stands in a local origin for the
+// public Anthropic host, so tests can see what reaches it. nil in production.
+var testHookPublicAnthropic func(host string) *url.URL
+
+// publicAnthropicURL is the Anthropic host itself: where requests go that the
+// session's route does not claim.
 func publicAnthropicURL(host string) *url.URL {
+	if testHookPublicAnthropic != nil {
+		if u := testHookPublicAnthropic(host); u != nil {
+			return u
+		}
+	}
 	return &url.URL{Scheme: "https", Host: host}
 }
 

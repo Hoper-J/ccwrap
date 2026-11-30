@@ -215,6 +215,7 @@ func (l *sessionLauncher) StartSupervisor() error {
 		CaptureTelemetry: l.launch.CaptureTelemetry,
 		NativeTLS:        l.launch.NativeTLS,
 		NativeTLSHello:   l.launch.NativeTLSHello,
+		AuthPlaceholder:  l.authPlaceholder(),
 	}
 	sv, err := supervisor.New(l.sessionPaths, 0, lc)
 	if err != nil {
@@ -302,10 +303,10 @@ func (l *sessionLauncher) WriteSessionSettings() error {
 	l.rollback.push(cleanup)
 	l.settingsArg = arg
 	authBootstrap := preflight.ChildAuthBootstrap{}
-	if l.pre.AuthBootstrap == model.AuthBootstrapPlaceholderActive {
+	if placeholder := l.authPlaceholder(); placeholder != "" {
 		authBootstrap = preflight.ChildAuthBootstrap{
 			EnvKey: l.pre.AuthBootstrapEnvKey,
-			Value:  newAuthPlaceholder(l.pre.ActiveProfileName),
+			Value:  placeholder,
 		}
 	}
 	// l.launch.Timezone is the resolved + validated effective TZ (runClaude
@@ -326,6 +327,18 @@ func (l *sessionLauncher) WriteSessionSettings() error {
 	// any value from an outer session.
 	l.childEnv = setEnvVar(l.childEnv, sessionIDEnv, l.sessionID)
 	return nil
+}
+
+// authPlaceholder is the credential Claude Code is launched with when the
+// route's credential is ccwrap's, "" when Claude Code keeps its own login.
+// The supervisor is told the same value (LaunchContext.AuthPlaceholder): by
+// it the session proxy knows Claude Code's requests from those of a program
+// that brought a credential of its own.
+func (l *sessionLauncher) authPlaceholder() string {
+	if l.pre == nil || l.pre.AuthBootstrap != model.AuthBootstrapPlaceholderActive {
+		return ""
+	}
+	return newAuthPlaceholder(l.pre.ActiveProfileName)
 }
 
 // claudeVersion is the Claude Code version the session's requests named, or

@@ -277,6 +277,11 @@ func recordClass(rec model.RequestRecord) string {
 	if rec.Synthetic {
 		return "synthetic"
 	}
+	// Another program's request, forwarded as it came (otherprogram.go): its
+	// own class, so it is told apart from the session's gateway requests.
+	if rec.OtherProgram {
+		return "other-program"
+	}
 	// Telemetry capture MITMs the allowlisted host and records the row with the
 	// INNER request method (POST), not CONNECT — so classify by exact-host
 	// FIRST, before the CONNECT check. Without this, a captured telemetry POST
@@ -288,9 +293,11 @@ func recordClass(rec model.RequestRecord) string {
 	if isTelemetryCaptureHost(rec.LogicalTargetHost) {
 		return "telemetry"
 	}
-	if rec.Method == http.MethodConnect {
-		// A blind-tunnel CONNECT (capture off) classifies as telemetry via the
-		// broad suffix matcher (Datadog) for the Activity filter.
+	if rec.Method == http.MethodConnect || !isAnthropicHost(rec.LogicalTargetHost) {
+		// Traffic the session only carries (carried.go): a blind-tunnel
+		// CONNECT, or a plain-HTTP request to a host that is not Anthropic's.
+		// One to a telemetry host (capture off) classifies as telemetry via
+		// the broad suffix matcher (Datadog) for the Activity filter.
 		if isTelemetryHost(rec.LogicalTargetHost) {
 			return "telemetry"
 		}

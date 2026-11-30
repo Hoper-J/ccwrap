@@ -57,7 +57,7 @@ func TestSwitchClearsUnmappedModels(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	sv.recordRequest(sess.public.ID, model.RequestRecord{Method: "POST", Path: "/v1/messages", StatusCode: 200, Model: "claude-fable-5-1", ModelUnmapped: true, ActiveProfileName: "gw"})
+	sv.recordRequest(sess.public.ID, model.RequestRecord{Method: "POST", LogicalTargetHost: "api.anthropic.com", Path: "/v1/messages", StatusCode: 200, Model: "claude-fable-5-1", ModelUnmapped: true, ActiveProfileName: "gw"})
 	if got := sess.snapshot().UnmappedModels; !reflect.DeepEqual(got, []string{"claude-fable-5-1"}) {
 		t.Fatalf("before switch: %v", got)
 	}

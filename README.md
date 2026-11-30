@@ -260,7 +260,7 @@ Projects 页里，每个文件夹可以 Continue（接着这里最近的一次�
 | `--profile NAME` | 从 `profiles.json` 选 profile，可以是 profile 名或 provider 组名 |
 | `--model-alias-file PATH` / `--model-alias LOGICAL=PROVIDER` | 内联 / 文件的 model alias 表。profile 里定义的 alias 优先 |
 | `--upstream-headers-file PATH` / `--upstream-header NAME=VALUE` | ccwrap 所有的上游 header，永不对 Claude 可见 |
-| `--capture-bodies`（或 `CCWRAP_CAPTURE_BODIES=1`）| 抓取请求与响应 body 查看。默认关。别名：`--capture-request-bodies` |
+| `--capture-bodies`（或 `CCWRAP_CAPTURE_BODIES=1`）| 抓取发往 Anthropic 域名的请求与响应 body 查看，发往别的主机的流量不抓。默认关。请求体只在声明了长度且不超过 32MB 时保存，流式发送或更大的照常转发、不保存；响应保存前 8MiB。每个会话最多留 256MB，放不下时先丢最旧的。别名：`--capture-request-bodies` |
 | `--capture-telemetry`（或 `CCWRAP_CAPTURE_TELEMETRY=1`）| 对 Claude Code 的遥测 host 白名单（datadog us5、sentry）做透明 MITM 并抓取 body 查看。默认关，不开启时遥测走盲隧道 |
 | `--quiet`（或 `CCWRAP_QUIET=1`）| 把启动横幅收成一行（`ccwrap → host · profile · inspect URL`）。默认关 |
 | `--timezone IANA`（或 `CCWRAP_TZ`）| 给 Claude Code 指定时区，让请求里的 `Today's date` 按该时区计算。首次在中国时区启动会提示是否对齐到 `America/Los_Angeles`，可用 `CCWRAP_NO_TZ_PROMPT=1` 或 `--no-init` 关掉提示。默认不注入 |
@@ -509,8 +509,9 @@ Activity 区是单一的实时列表 + 类别筛选器：
 | 类别 | 内容 |
 |------|------|
 | `forwarded-api` | 转发到上游网关的请求（model API 调用）。可展开 |
+| `other-program` | 别的程序带着自己的凭据发给 Anthropic API 的请求，比如 Claude Code 跑的命令里的 curl、你项目的测试。原样转发到 Anthropic，不走 profile。有这类请求时才出现这个筛选项。可展开 |
 | `synthetic` | ccwrap 在本地直接回的请求（比如 `/v1/models`、MCP registry shim、OAuth bootstrap）|
-| `tunnel` | 盲 CONNECT 隧道：host 通过 ccwrap CONNECT 但没做 MITM |
+| `tunnel` | 发往别的主机、ccwrap 只负责转发的流量：盲 CONNECT 隧道（不做 MITM）和明文 HTTP 请求。只记去向和状态码 |
 | `telemetry` | Claude Code 自己的 datadog / statsig 遥测流量。会显示但被标记 |
 | `errors` | 上游 / 路由解析 / 启动错误 |
 | `trace` | profile 切换、posture 变化、refused 转换 |
@@ -559,6 +560,10 @@ ccwrap **保留但不预执行**：
 ccwrap **解析并重新注入**模型偏好 env（`ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_*_MODEL*`、`ANTHROPIC_SMALL_FAST_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`）：从父进程 env + 可信 Claude 设置中解析后注入子进程，作为经宿主中介的用户意图保留，而不是直接丢弃。
 
 `ANTHROPIC_CUSTOM_HEADERS` 是 Claude 可见的。路由到第三方上游时，auth 风格的 header 名（`Authorization`、`X-API-Key`、`Api-Key`、`X-Gateway-Key`、`X-LitellM-Key`、`X-Provider-Key`、任何 token/secret/credential 风格的）启动前就阻塞；值不会出现在诊断里。网关专属 header 应该用 `CCWRAP_UPSTREAM_HEADERS_JSON` / `CCWRAP_UPSTREAM_HEADERS_FILE` / 可重复的 `--upstream-header` 让它们保持 ccwrap-owned。
+
+Claude Code 里跑的命令（Bash 工具、`!` 命令、hook）会继承上面的代理和 CA 变量，所以 curl、Python、Git 这类认代理环境变量的程序，请求也会经过会话代理。发给 Anthropic API 的请求里，ccwrap 只给 Claude Code 自己的那些换凭据、走 profile。带着自己的凭据（不是 ccwrap 发的占位符）、又不是 Claude Code 发的请求，会原样转发到 `api.anthropic.com`：不换 key、不改模型名，也不计入会话的健康状态，在 Activity 里归到 `other-program`。一方透传启动的会话没有占位符，这时只判断 `/v1/messages` 这一族路径（Claude Code 在这些路径上一定带着自己的 User-Agent）。
+
+发往别的主机的流量（HTTPS 走盲隧道，明文 HTTP 直接转发），不管是 Claude Code 还是命令发的，ccwrap 都只负责转发：不换凭据、不改内容，不记请求头和 body（打开 `--capture-telemetry` 时白名单里的遥测主机除外），它成功还是失败也不影响会话的健康状态。会话的问题和健康状态只跟 Claude Code 发往 Anthropic 域名的请求有关。连不上的隧道记在 Activity 的 Errors 里。
 
 </details>
 

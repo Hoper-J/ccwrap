@@ -128,6 +128,15 @@ func TestFrameHeaderHeroAndPollStrip(t *testing.T) {
 	if strings.Contains(sj, "SYNTHETIC") {
 		t.Fatalf("TUI must NOT render Web-style 'SYNTHETIC'")
 	}
+	// Another program's request is told apart the same way, in both views.
+	otherSnap := snap
+	otherSnap.requests = []model.RequestRecord{{Method: "GET", OtherProgram: true, Path: "/v1/models", StatusCode: 401, ActualUpstreamHost: "api.anthropic.com"}}
+	for _, view := range []string{"requests", "overview"} {
+		oj := strings.Join(buildFrameFromSnapshot("/r", otherSnap, pal, view, time.Second, time.Second, 110), "\n")
+		if !strings.Contains(oj, "OTHER GET") {
+			t.Fatalf("[%s] TUI must mark another program's request 'OTHER GET', got:\n%s", view, oj)
+		}
+	}
 }
 
 func TestFrameFooterRealKeys(t *testing.T) {

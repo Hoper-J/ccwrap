@@ -3,6 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/Hoper-J/ccwrap/internal/model"
+	"github.com/Hoper-J/ccwrap/internal/preflight"
 )
 
 // The placeholder is deliberately stable per profile (NOT per session):
@@ -57,5 +60,21 @@ func TestAuthPlaceholderHeaderSafeAndCollisionFree(t *testing.T) {
 	}
 	if newAuthPlaceholder("a b") == newAuthPlaceholder("ab") {
 		t.Fatal("sanitization collision: \"a b\" and \"ab\" produced the same placeholder")
+	}
+}
+
+// The supervisor is told the placeholder Claude Code is launched with — the
+// session proxy knows Claude Code's requests by it — and nothing when Claude
+// Code keeps its own login, so that every credential there is "not ccwrap's".
+func TestLauncherAuthPlaceholderFollowsTheBootstrap(t *testing.T) {
+	l := &sessionLauncher{pre: &preflight.Result{AuthBootstrap: model.AuthBootstrapPlaceholderActive, ActiveProfileName: "gateway"}}
+	if got, want := l.authPlaceholder(), newAuthPlaceholder("gateway"); got != want {
+		t.Fatalf("authPlaceholder = %q, want the child's placeholder %q", got, want)
+	}
+	for _, bootstrap := range []model.AuthBootstrap{model.AuthBootstrapNotNeeded, model.AuthBootstrapMissing} {
+		l.pre.AuthBootstrap = bootstrap
+		if got := l.authPlaceholder(); got != "" {
+			t.Fatalf("bootstrap %s gives Claude Code no placeholder, got %q", bootstrap, got)
+		}
 	}
 }

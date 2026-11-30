@@ -442,6 +442,11 @@ type SessionCloseRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// RequestRecord is one request that went through a session's proxy. A request
+// to an Anthropic host is recorded with its headers (credentials masked) and,
+// with capture on, its bodies. A request the session only carries, to any
+// other host, is recorded by where it went and how it ended: no headers, no
+// bodies, nothing of what the host answered.
 type RequestRecord struct {
 	Timestamp          time.Time       `json:"timestamp"`
 	SessionID          string          `json:"session_id"`
@@ -488,6 +493,11 @@ type RequestRecord struct {
 	// ModelUnmapped marks a Claude model sent as-is to a third-party route
 	// whose aliases map other models but not this one.
 	ModelUnmapped bool `json:"model_unmapped,omitempty"`
+	// OtherProgram marks a request to an Anthropic API host that another
+	// program sent with its own credential — a command Claude Code ran,
+	// say. ccwrap forwards it to the host it named as it came: the session's
+	// route, credential and model aliases are for Claude Code's requests.
+	OtherProgram bool `json:"other_program,omitempty"`
 	// Failure explains a request that ended with an error status. Recorded
 	// whether or not body capture is on.
 	Failure *RequestFailure `json:"failure,omitempty"`
@@ -540,8 +550,9 @@ type RequestFailure struct {
 // RequestBodyRef is the in-ring reference to a request body spilled to a
 // per-session file. The 250-ring carries only this, never the bytes.
 // Truncated is set true on the telemetry-capture path when a captured body
-// exceeds telemetryBodyCapBytes and is stored truncated; the (uncapped)
-// request-body path leaves it false.
+// exceeds telemetryBodyCapBytes and is stored truncated; the request-body
+// path leaves it false, since a request body over its cap is not captured at
+// all.
 type RequestBodyRef struct {
 	ID         string    `json:"id"`
 	Size       int64     `json:"size"`
@@ -564,10 +575,24 @@ func (r RequestRecord) MethodLabel() string {
 	return r.Method
 }
 
+// AnthropicAPIHost reports whether host is the Anthropic API: the host Claude
+// Code sends its model requests to, and the one a session's route, credential
+// and model aliases apply to.
+func AnthropicAPIHost(host string) bool {
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(host), ".")) {
+	case "api.anthropic.com", "api-staging.anthropic.com":
+		return true
+	}
+	return false
+}
+
 // ModelRequest reports a request Claude Code sent for a model turn: POST
-// /v1/messages, not one ccwrap answered itself.
+// /v1/messages to the Anthropic API host, not one ccwrap answered itself and
+// not another program's. The same path on any other host is traffic the
+// session only carries. The session's failure count, issues and Health follow
+// these requests only.
 func (r RequestRecord) ModelRequest() bool {
-	if r.Synthetic || !strings.EqualFold(r.Method, http.MethodPost) {
+	if r.Synthetic || r.OtherProgram || !strings.EqualFold(r.Method, http.MethodPost) || !AnthropicAPIHost(r.LogicalTargetHost) {
 		return false
 	}
 	path, _, _ := strings.Cut(r.Path, "?")

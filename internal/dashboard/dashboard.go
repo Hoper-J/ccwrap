@@ -719,12 +719,13 @@ func renderRequestRows(pal ui.Palette, reqs []model.RequestRecord, n int) []stri
 	for i := len(reqs) - 1; i >= 0; i-- {
 		rec := reqs[i]
 		// TUI uses the short "SYNTH GET" label (NOT Web's
-		// full "SYNTHETIC"); synthetic rows dim so they recede.
+		// full "SYNTHETIC"); synthetic rows dim so they recede, and so do
+		// another program's ("OTHER POST").
 		// Status tier mirrors the web Details cell: 4xx amber, 5xx rose.
 		// Pad BEFORE colorizing (ANSI codes would count into %-width), and
-		// keep synthetic rows plain so the whole-line Dim wrap stays clean.
+		// keep receding rows plain so the whole-line Dim wrap stays clean.
 		statusStr := fmt.Sprintf("%3d", rec.StatusCode)
-		if !rec.Synthetic {
+		if !recedes(rec) {
 			if rec.StatusCode >= 500 && rec.StatusCode < 600 {
 				statusStr = pal.Red(statusStr)
 			} else if rec.StatusCode >= 400 && rec.StatusCode < 500 {
@@ -741,7 +742,7 @@ func renderRequestRows(pal ui.Palette, reqs []model.RequestRecord, n int) []stri
 			trimDisplay(string(rec.StreamState), 10),
 			trimDisplay(rec.ActualUpstreamHost, 24),
 		)
-		if rec.Synthetic {
+		if recedes(rec) {
 			line = pal.Dim(line)
 		}
 		lines = append(lines, line)
@@ -752,6 +753,13 @@ func renderRequestRows(pal ui.Palette, reqs []model.RequestRecord, n int) []stri
 		}
 	}
 	return lines
+}
+
+// recedes reports the rows that are not the session's own traffic to its
+// upstream, and so are dimmed: ccwrap's synthetic answers and another
+// program's requests.
+func recedes(rec model.RequestRecord) bool {
+	return rec.Synthetic || rec.OtherProgram
 }
 
 // requestFailureLine is a failed request's reason, short, then ccwrap's hint.
@@ -859,7 +867,7 @@ func renderActivityRows(pal ui.Palette, reqs []model.RequestRecord, errs []model
 			trimDisplay(main, 44),
 			trimDisplay(fmt.Sprintf("%s · %d ms · %s · %s", status, rec.LatencyMS, rec.StreamState, fallbackText(rec.ActualUpstreamHost, rec.LogicalTargetHost)), 68),
 		)
-		if rec.Synthetic {
+		if recedes(rec) {
 			line = pal.Dim(line)
 		}
 		rows = append(rows, activityRow{when: rec.Timestamp, line: line})
