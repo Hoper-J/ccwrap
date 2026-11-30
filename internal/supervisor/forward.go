@@ -15,10 +15,12 @@ import (
 
 // forwardTarget is where an entry point (handleForwardProxyRequest for
 // plain-HTTP proxy requests, mitmHandler for MITM'd Anthropic connections)
-// routed one request. forwardToUpstream does the rest.
+// routed one request addressed to an Anthropic host. forwardToUpstream does
+// the rest. A request for any other host never gets here: it is only carried
+// (carried.go).
 type forwardTarget struct {
-	// logicalHost is the host Claude Code addressed; upstreamHost is the
-	// host the request actually goes to.
+	// logicalHost is the Anthropic host the request addressed; upstreamHost
+	// is the host it actually goes to.
 	logicalHost  string
 	upstreamHost string
 	// applyAuth is set for Anthropic API hosts: ccwrap rewrites model
@@ -152,7 +154,7 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 				Method:                r.Method,
 				LogicalTargetHost:     t.logicalHost,
 				ActualUpstreamHost:    t.upstreamHost,
-				Path:                  pathForRecord(r.URL, isAnthropicHost(t.logicalHost)),
+				Path:                  pathForRecord(r.URL, true),
 				StatusCode:            http.StatusBadGateway,
 				LatencyMS:             time.Since(start).Milliseconds(),
 				StreamState:           model.StreamStateUnknown,
@@ -273,7 +275,7 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 			if t.otherProgram {
 				// The request row says what happened; the session's errors
 				// and issues are about Claude Code's requests.
-				tap.noUpstream(summary, routeSuggestion(errClass), "")
+				tap.noUpstream(summary, carriedFailureHint, "")
 			} else {
 				tap.noUpstream(summary, routeSuggestion(errClass), issueForError(errClass, t.upstreamHost))
 				sp.supervisor.recordError(sp.session.public.ID, model.ErrorRecord{
@@ -314,7 +316,7 @@ func (sp *sessionProxy) forwardToUpstream(w http.ResponseWriter, r *http.Request
 		ClientHelloKey:     helloKey,
 		LogicalTargetHost:  t.logicalHost,
 		ActualUpstreamHost: t.upstreamHost,
-		Path:               pathForRecord(r.URL, isAnthropicHost(t.logicalHost)),
+		Path:               pathForRecord(r.URL, true),
 		StatusCode:         rw.StatusCode(),
 		LatencyMS:          latency.Milliseconds(),
 		StreamState:        detectStreamState(r, rw.HeaderSnapshot()),

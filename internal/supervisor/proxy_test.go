@@ -2898,10 +2898,10 @@ func TestRequestSSEEventCarriesClass(t *testing.T) {
 	}
 	// Cross-check against recordClass itself so the assertion tracks the
 	// single-source rule, not a hardcoded string.
-	if want := recordClass(model.RequestRecord{Method: http.MethodPost, Path: fwd.path}); fwd.class != want {
+	if want := recordClass(model.RequestRecord{Method: http.MethodPost, LogicalTargetHost: "api.anthropic.com", Path: fwd.path}); fwd.class != want {
 		t.Fatalf("forwarded class %q != recordClass %q", fwd.class, want)
 	}
-	if want := recordClass(model.RequestRecord{Method: http.MethodPost, Path: syn.path, Synthetic: true}); syn.class != want {
+	if want := recordClass(model.RequestRecord{Method: http.MethodPost, LogicalTargetHost: "api.anthropic.com", Path: syn.path, Synthetic: true}); syn.class != want {
 		t.Fatalf("synthetic class %q != recordClass %q", syn.class, want)
 	}
 	// (b) the embedded model.RequestRecord is still flattened: method,

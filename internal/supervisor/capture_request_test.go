@@ -19,7 +19,9 @@ import (
 // Capturing a request body means reading all of it before any of it goes
 // upstream. These tests pin where that stops: a body is captured only when it
 // declares its length and stays within requestBodyCapBytes; any other body is
-// forwarded exactly as it would be with capture off.
+// forwarded exactly as it would be with capture off. The requests here go to
+// the API host over plain HTTP, so they are on the session's route, where
+// capture applies; the route leads to the test's upstream.
 
 // bodySink is an upstream that keeps the body of each request by path.
 type bodySink struct {
@@ -94,8 +96,7 @@ func TestStreamedRequestBodyIsForwardedAsItArrivesWithCaptureOn(t *testing.T) {
 		_, _ = io.WriteString(pw, "part-2")
 		_ = pw.Close()
 	}()
-	// A plain-HTTP request to a host of its own: ccwrap forwards it itself.
-	req, err := http.NewRequest(http.MethodPost, upstream.URL+"/upload", pr)
+	req, err := http.NewRequest(http.MethodPost, "http://api.anthropic.com/upload", pr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestRequestBodyCaptureStopsAtTheCap(t *testing.T) {
 	client, sess, hc := streamingCaptureSessionClass(t, "cc.sock", upstream.Server, model.RouteClassFirstParty)
 	within, over := strings.Repeat("a", 32), strings.Repeat("b", 33)
 	for path, body := range map[string]string{"/within": within, "/over": over} {
-		resp, err := hc.Post(upstream.URL+path, "application/octet-stream", strings.NewReader(body))
+		resp, err := hc.Post("http://api.anthropic.com"+path, "application/octet-stream", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}

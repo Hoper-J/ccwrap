@@ -27,6 +27,10 @@ import (
 //   - noteErrorLocked: ccwrap's own failures (by issueForError);
 //   - noteNativeTLSLocked: native-TLS dials, blocked or mirrored;
 //   - notePostureLocked: a published route, which settles what it changes.
+//
+// Issues are about the session's route. Traffic the session only carries
+// (carried.go) opens none: its failures stay in the error list and on their
+// request rows.
 
 // Activity filters a show_activity fix can point at.
 const (
@@ -103,15 +107,19 @@ func (ss *sessionState) resolveIssueLocked(id, resolution string) {
 	}
 }
 
-// issueForError is the issue a ccwrap-side error class counts toward.
-// Upstream error statuses are filed by failureIssue instead.
+// issueForError is the issue a ccwrap-side error class counts toward, or ""
+// for an error of traffic the session only carries: a tunnel that could not
+// be opened, telemetry that could not be delivered. Upstream error statuses
+// are filed by failureIssue instead.
 func issueForError(class, host string) string {
 	switch {
 	case class == "ccwrap_auth_missing":
 		return model.IssueAuthMissing
 	case class == "native_tls_blocked":
 		return model.IssueNativeTLSBlocked
-	case class == "upstream_unreachable" && !isTelemetryCaptureHost(host):
+	case strings.HasPrefix(class, blindTunnelErrorClassPrefix), isTelemetryCaptureHost(host):
+		return ""
+	case class == "upstream_unreachable":
 		return model.IssueUpstreamUnreachable
 	}
 	return model.IssueRequestsFailing
@@ -190,6 +198,9 @@ func (ss *sessionState) noteErrorLocked(rec model.ErrorRecord, now time.Time) {
 		return
 	}
 	id := issueForError(rec.ErrorClass, rec.UpstreamHost)
+	if id == "" {
+		return
+	}
 	if id == model.IssueAuthMissing || id == model.IssueNativeTLSBlocked {
 		// The route and the native-TLS dials open and resolve these; a
 		// refused or blocked request only counts toward an open one.

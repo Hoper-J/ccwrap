@@ -573,6 +573,31 @@ func TestOtherProgramRequestsStayOutOfSessionHealth(t *testing.T) {
 	}
 }
 
+// When ccwrap cannot reach Anthropic for another program's request, the row
+// says why it answered 502; the session's errors and issues are not about it.
+func TestOtherProgramRequestWhenAnthropicIsUnreachable(t *testing.T) {
+	fx := newOtherProgramFixture(t, testPlaceholder)
+	dead := mustParse(t, "http://"+deadAddr(t))
+	prev := testHookPublicAnthropic
+	testHookPublicAnthropic = func(string) *url.URL { return cloneURL(dead) }
+	t.Cleanup(func() { testHookPublicAnthropic = prev })
+
+	if status, _ := fx.send(t, http.MethodPost, "https://api.anthropic.com/v1/messages", messagesBody, "X-Api-Key", "sk-own"); status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
+	}
+	rec := fx.record(t, "/v1/messages")
+	if !rec.OtherProgram || rec.Failure == nil || rec.Failure.Source != "ccwrap" || rec.Failure.Message == "" || rec.Failure.Hint != carriedFailureHint {
+		t.Fatalf("the row must say why ccwrap answered 502: %+v", rec.Failure)
+	}
+	s := fx.session(t)
+	if s.Health != model.HealthOK || len(s.Issues) != 0 || s.RecentFailedCount != 0 || s.RecentErrorCount != 0 {
+		t.Fatalf("it must not touch the session: health=%s issues=%+v failed=%d errors=%d", s.Health, s.Issues, s.RecentFailedCount, s.RecentErrorCount)
+	}
+	if n := len(fx.gateway.requests()); n != 0 {
+		t.Fatalf("the gateway must not see it, saw %d", n)
+	}
+}
+
 // Over native TLS another program's request goes upstream on its own
 // connection's ClientHello, and its shape is not counted as one of Claude
 // Code's stacks: no paths, no requests, never the main one.

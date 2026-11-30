@@ -293,9 +293,11 @@ func recordClass(rec model.RequestRecord) string {
 	if isTelemetryCaptureHost(rec.LogicalTargetHost) {
 		return "telemetry"
 	}
-	if rec.Method == http.MethodConnect {
-		// A blind-tunnel CONNECT (capture off) classifies as telemetry via the
-		// broad suffix matcher (Datadog) for the Activity filter.
+	if rec.Method == http.MethodConnect || !isAnthropicHost(rec.LogicalTargetHost) {
+		// Traffic the session only carries (carried.go): a blind-tunnel
+		// CONNECT, or a plain-HTTP request to a host that is not Anthropic's.
+		// One to a telemetry host (capture off) classifies as telemetry via
+		// the broad suffix matcher (Datadog) for the Activity filter.
 		if isTelemetryHost(rec.LogicalTargetHost) {
 			return "telemetry"
 		}

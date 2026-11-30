@@ -19,7 +19,7 @@ func TestSessionKeepsClaudeConversation(t *testing.T) {
 		if conversation != "" {
 			h.Set(ui.ClaudeSessionHeader, conversation)
 		}
-		srv.recordRequest(id, model.RequestRecord{SessionID: id, Method: http.MethodPost, Path: "/v1/messages", RequestHeaders: h})
+		srv.recordRequest(id, model.RequestRecord{SessionID: id, Method: http.MethodPost, LogicalTargetHost: "api.anthropic.com", Path: "/v1/messages", RequestHeaders: h})
 	}
 	send("")
 	if got := sess.snapshot().ClaudeSessionID; got != "" {
@@ -45,7 +45,7 @@ func TestSessionKeepsClaudeVersion(t *testing.T) {
 	send := func(ua string) {
 		h := http.Header{}
 		h.Set("User-Agent", ua)
-		srv.recordRequest(id, model.RequestRecord{SessionID: id, Method: http.MethodPost, Path: "/v1/messages", RequestHeaders: h})
+		srv.recordRequest(id, model.RequestRecord{SessionID: id, Method: http.MethodPost, LogicalTargetHost: "api.anthropic.com", Path: "/v1/messages", RequestHeaders: h})
 	}
 	send("claude-cli/2.1.296 (external, sdk-cli)")
 	send("curl/8.7.1")

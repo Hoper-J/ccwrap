@@ -417,6 +417,12 @@ func (sp *sessionProxy) handleForwardProxyRequest(w http.ResponseWriter, r *http
 		Summary:   "forwarding plain HTTP request",
 		Detail:    fmt.Sprintf("%s %s -> %s", r.Method, redactedForwardProxyURL(r.URL), target.Host),
 	})
+	// A host that is not Anthropic's is off the session's route: the request
+	// is only carried (carried.go).
+	if !isAnthropicHost(logicalHost) {
+		sp.forwardCarried(w, r, ap, start, target, logicalHost)
+		return
+	}
 	sp.forwardToUpstream(w, r, ap, start, forwardTarget{
 		logicalHost:  logicalHost,
 		upstreamHost: actualUpstreamHost,
@@ -807,7 +813,7 @@ func (sp *sessionProxy) handleBlindTunnel(w http.ResponseWriter, r *http.Request
 			ErrorClass:      "blind_tunnel_dial_failed",
 			Summary:         fmt.Sprintf("target dial failed: %v", err),
 			UpstreamHost:    logicalHost,
-			SuggestedAction: "check target reachability and egress proxy configuration",
+			SuggestedAction: carriedFailureHint,
 		})
 		sp.supervisor.recordTrace(sessionID, model.TraceRecord{
 			Timestamp: time.Now(),

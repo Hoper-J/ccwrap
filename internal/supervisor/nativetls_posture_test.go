@@ -126,9 +126,10 @@ func TestNativeTLSErrorPersistsAcrossSuccessfulRequest(t *testing.T) {
 	// A successful request through the REAL recordRequest path must NOT clear the
 	// error while we are still blocked.
 	srv.recordRequest(sess.public.ID, model.RequestRecord{
-		SessionID: sess.public.ID,
-		Method:    "POST",
-		Path:      "/v1/messages",
+		SessionID:         sess.public.ID,
+		Method:            "POST",
+		LogicalTargetHost: "api.anthropic.com",
+		Path:              "/v1/messages",
 	})
 	if got := sess.snapshot().Health; got != model.HealthError {
 		t.Fatalf("a successful request must NOT clear native-tls error while blocked: Health=%q want error", got)
@@ -137,9 +138,10 @@ func TestNativeTLSErrorPersistsAcrossSuccessfulRequest(t *testing.T) {
 	// Mirroring resumes; the next successful request restores Health=ok.
 	sp.recordNativeTLS(true, "")
 	srv.recordRequest(sess.public.ID, model.RequestRecord{
-		SessionID: sess.public.ID,
-		Method:    "POST",
-		Path:      "/v1/messages",
+		SessionID:         sess.public.ID,
+		Method:            "POST",
+		LogicalTargetHost: "api.anthropic.com",
+		Path:              "/v1/messages",
 	})
 	if got := sess.snapshot().Health; got != model.HealthOK {
 		t.Fatalf("after mirror resumes + a successful request: Health=%q want ok", got)

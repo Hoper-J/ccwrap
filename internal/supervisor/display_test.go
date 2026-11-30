@@ -186,8 +186,10 @@ func TestRecordClassAndPartition(t *testing.T) {
 		rec  model.RequestRecord
 		want string
 	}{
-		{model.RequestRecord{Method: "POST", Path: "/v1/messages"}, "forwarded-api"},
-		{model.RequestRecord{Method: "GET", Path: "/v1/models"}, "forwarded-api"},
+		{model.RequestRecord{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com"}, "forwarded-api"},
+		{model.RequestRecord{Method: "GET", Path: "/v1/models", LogicalTargetHost: "api.anthropic.com"}, "forwarded-api"},
+		// Any Anthropic host ccwrap decrypts is on the route, not only the API.
+		{model.RequestRecord{Method: "POST", Path: "/v1/oauth/token", LogicalTargetHost: "platform.claude.com"}, "forwarded-api"},
 		{model.RequestRecord{Method: "POST", Path: "/api/event_logging/v2/batch", Synthetic: true}, "synthetic"},
 		{model.RequestRecord{Method: http.MethodConnect, Path: "x:443"}, "tunnel"},
 		{model.RequestRecord{Method: http.MethodConnect, Synthetic: true}, "synthetic"}, // synthetic wins over CONNECT
@@ -225,6 +227,13 @@ func TestRecordClassAndPartition(t *testing.T) {
 		{model.RequestRecord{Method: http.MethodConnect, LogicalTargetHost: "platform.claude.com"}, "tunnel"},
 		// Defensive: empty LogicalTargetHost falls back to 'tunnel'.
 		{model.RequestRecord{Method: http.MethodConnect}, "tunnel"},
+		// A plain-HTTP request to a host that is not Anthropic's is carried
+		// like a tunnel, whatever its path: the Messages path on a gateway of
+		// the user's own is not one of the session's API requests.
+		{model.RequestRecord{Method: "GET", Path: "/index.html", LogicalTargetHost: "example.org"}, "tunnel"},
+		{model.RequestRecord{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "gateway.internal"}, "tunnel"},
+		{model.RequestRecord{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com.example.org"}, "tunnel"},
+		{model.RequestRecord{Method: "POST", Path: "/api/v2/logs", LogicalTargetHost: "browser-intake.datadoghq.com"}, "telemetry"},
 		// Defensive: a substring that's not a host SUFFIX must not match
 		// (e.g., a domain that merely contains 'datadoghq.com' as a label).
 		{model.RequestRecord{Method: http.MethodConnect, LogicalTargetHost: "not-datadoghq.com.example.org"}, "tunnel"},
@@ -235,11 +244,11 @@ func TestRecordClassAndPartition(t *testing.T) {
 		}
 	}
 	reqs := []model.RequestRecord{
-		{Method: "POST", Path: "/v1/messages"},
+		{Method: "POST", Path: "/v1/messages", LogicalTargetHost: "api.anthropic.com"},
 		{Method: "POST", Path: "/api/event_logging", Synthetic: true},
 		{Method: http.MethodConnect, Path: "h:443"},
 		{Method: "POST", Path: "/v1/messages", Synthetic: true},
-		{Method: "GET", Path: "/v1/x"},
+		{Method: "GET", Path: "/v1/x", LogicalTargetHost: "api.anthropic.com"},
 		{Method: http.MethodConnect, LogicalTargetHost: "http-intake.logs.us5.datadoghq.com"},
 	}
 	cnt := map[string]int{}

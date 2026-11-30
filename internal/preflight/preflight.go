@@ -139,8 +139,9 @@ func ClassifyRoute(apiBaseURL *url.URL) model.RouteClass {
 	if apiBaseURL == nil {
 		return model.RouteClassFirstParty
 	}
-	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(apiBaseURL.Hostname()), "."))
-	if host == "api.anthropic.com" || host == "api-staging.anthropic.com" {
+	// The same predicate decides which host a session routes and judges, so a
+	// base URL counted as first-party here is always one ccwrap intercepts.
+	if model.AnthropicAPIHost(apiBaseURL.Hostname()) {
 		return model.RouteClassFirstParty
 	}
 	return model.RouteClassThirdPartyHidden

@@ -260,7 +260,7 @@ Over SSH or without a graphical session, `ccwrap open` opens no browser: it prin
 | `--profile NAME` | Pick a profile from `profiles.json`; can be a profile name or a provider group. |
 | `--model-alias-file PATH` / `--model-alias LOGICAL=PROVIDER` | Inline / file model alias map. Profile-defined aliases take precedence. |
 | `--upstream-headers-file PATH` / `--upstream-header NAME=VALUE` | ccwrap-owned upstream headers, never Claude-visible. |
-| `--capture-bodies` (or `CCWRAP_CAPTURE_BODIES=1`) | Capture request + response bodies for the inspector. Default OFF. A request body is kept only when it declares its length and is at most 32 MB; a streamed or larger one is forwarded as usual and not kept. Responses are kept up to their first 8 MiB. A session keeps at most 256 MB, dropping the oldest first when it runs out of room. Alias: `--capture-request-bodies`. |
+| `--capture-bodies` (or `CCWRAP_CAPTURE_BODIES=1`) | Capture the request + response bodies of traffic to Anthropic's hosts for the inspector; traffic to other hosts is never captured. Default OFF. A request body is kept only when it declares its length and is at most 32 MB; a streamed or larger one is forwarded as usual and not kept. Responses are kept up to their first 8 MiB. A session keeps at most 256 MB, dropping the oldest first when it runs out of room. Alias: `--capture-request-bodies`. |
 | `--capture-telemetry` (or `CCWRAP_CAPTURE_TELEMETRY=1`) | Transparently MITM Claude Code's allowlisted telemetry hosts (datadog us5, sentry) and capture those bodies for the inspector. Default OFF — telemetry is otherwise blind-tunneled. |
 | `--quiet` (or `CCWRAP_QUIET=1`) | Collapse the launch banner to one line (`ccwrap → host · profile · inspect URL`). Default off. |
 | `--timezone IANA` (or `CCWRAP_TZ`) | Set Claude Code's timezone so the request's `Today's date` is computed in that zone. The first run in a China timezone prompts whether to align to `America/Los_Angeles`; suppress the prompt with `CCWRAP_NO_TZ_PROMPT=1` or `--no-init`. No injection by default. |
@@ -511,7 +511,7 @@ The Activity section is a single live feed with class filters:
 | `forwarded-api` | Requests forwarded to the upstream gateway (model API calls). Expandable. |
 | `other-program` | Requests another program sent to the Anthropic API with a credential of its own — a curl or your project's tests, run by Claude Code. Forwarded to Anthropic as they came, not through the profile. The filter appears only while there is one. Expandable. |
 | `synthetic` | Requests ccwrap answered locally (e.g. `/v1/models`, MCP registry shims, OAuth bootstrap). |
-| `tunnel` | Blind CONNECT tunnels — host CONNECT'd through ccwrap without MITM. |
+| `tunnel` | Traffic to other hosts, which ccwrap only passes on: blind CONNECT tunnels (no MITM) and plain-HTTP requests. Only the destination and the status are recorded. |
 | `telemetry` | Claude Code's own datadog / statsig telemetry traffic. Visible but flagged. |
 | `errors` | Upstream / route resolution / preflight errors. |
 | `trace` | Profile switches, posture changes, refused transitions. |
@@ -562,6 +562,8 @@ ccwrap **resolves and re-injects** model preference env (`ANTHROPIC_MODEL`, `ANT
 `ANTHROPIC_CUSTOM_HEADERS` is Claude-visible. When routing to a third-party upstream, auth-style header names (`Authorization`, `X-API-Key`, `Api-Key`, `X-Gateway-Key`, `X-LitellM-Key`, `X-Provider-Key`, anything token/secret/credential-style) are blocked before launch; values never appear in diagnostics. Gateway-only headers should use `CCWRAP_UPSTREAM_HEADERS_JSON` / `CCWRAP_UPSTREAM_HEADERS_FILE` / repeatable `--upstream-header` so they stay ccwrap-owned.
 
 Commands Claude Code runs (its Bash tool, `!` commands, hooks) inherit the proxy and CA variables above, so programs that honor proxy env vars — curl, Python, Git — go through the session proxy too. On the Anthropic API, ccwrap swaps the credential and applies the profile only for Claude Code's own requests. A request that carries a credential of its own (anything but the placeholder ccwrap issued) and is not Claude Code's goes to `api.anthropic.com` as it came: no key swap, no model alias, nothing counted toward the session's Health, and it shows under `other-program` in Activity. A session launched in first-party passthrough has no placeholder, so there only the `/v1/messages` paths are judged (Claude Code always sends its own User-Agent on them).
+
+Traffic to any other host (HTTPS through a blind tunnel, plain HTTP forwarded directly), whether from Claude Code or from a command, is only passed on: no credential swap, no rewrite, no headers or bodies recorded (the allowlisted telemetry hosts under `--capture-telemetry` excepted), and whether it succeeds or fails does not touch the session's Health. A session's issues and Health are about Claude Code's requests to Anthropic's hosts only. A tunnel that cannot be opened is listed under Errors in Activity.
 
 </details>
 

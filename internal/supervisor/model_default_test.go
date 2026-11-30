@@ -67,7 +67,7 @@ func sessionOnGatewayProfile(t *testing.T) (*model.Session, *sessionState, strin
 func TestModelDefaultSavesAndApplies(t *testing.T) {
 	sess, state, dir := sessionOnGatewayProfile(t)
 	socket := state.proxy.supervisor.paths.SocketPath
-	state.proxy.supervisor.recordRequest(sess.ID, model.RequestRecord{Method: "POST", Path: "/v1/messages", StatusCode: 200, Model: "claude-opus-5-5", ModelUnmapped: true, ActiveProfileName: "gw"})
+	state.proxy.supervisor.recordRequest(sess.ID, model.RequestRecord{Method: "POST", LogicalTargetHost: "api.anthropic.com", Path: "/v1/messages", StatusCode: 200, Model: "claude-opus-5-5", ModelUnmapped: true, ActiveProfileName: "gw"})
 	if len(state.snapshot().UnmappedModels) != 1 {
 		t.Fatal("setup: no unmapped model")
 	}
