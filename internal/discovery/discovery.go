@@ -15,7 +15,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/control"
 	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 )
 
 // scanProbeConcurrency caps simultaneous control-socket probes during
@@ -219,25 +219,18 @@ func Cleanup(paths app.Paths) ([]string, error) {
 	return removed, nil
 }
 
+// staleState reports a session whose supervisor has ended: its pid is gone,
+// or names another process now. A supervisor this observer cannot tell
+// either way is not stale; whether it answers is the control socket's to say.
 func staleState(m model.SessionManifest) (bool, string) {
 	if m.SupervisorPID <= 0 {
 		return true, "invalid supervisor pid"
 	}
-	if m.SupervisorStartToken != "" {
-		exists, match, err := procmeta.Matches(m.SupervisorPID, m.SupervisorStartToken)
-		if err != nil {
-			return true, "supervisor not running"
-		}
-		if !exists {
-			return true, "supervisor not running"
-		}
-		if !match {
-			return true, "supervisor pid reused"
-		}
-		return false, ""
-	}
-	if !procmeta.Exists(m.SupervisorPID) {
+	switch procidentity.Check(m.SupervisorPID, m.RecordedSupervisorIdentity()) {
+	case procidentity.Gone:
 		return true, "supervisor not running"
+	case procidentity.Different:
+		return true, "supervisor pid reused"
 	}
 	return false, ""
 }

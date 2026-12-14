@@ -17,7 +17,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/dashboard"
 	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/ui"
 )
 
@@ -228,9 +228,10 @@ func verifyStopTarget(ds model.DiscoveredSession) error {
 	if !ds.Reachable {
 		return fmt.Errorf("session %s is not reachable; refusing stop request", ds.Manifest.SessionID)
 	}
-	if strings.TrimSpace(ds.Manifest.SupervisorStartToken) != "" {
-		exists, match, err := procmeta.Matches(ds.Manifest.SupervisorPID, ds.Manifest.SupervisorStartToken)
-		if err == nil && (!exists || !match) {
+	// An identity this process cannot tell either way does not stop here:
+	// the supervisor itself answers for the session below.
+	if recorded := strings.TrimSpace(ds.Manifest.RecordedSupervisorIdentity()); recorded != "" {
+		if v := procidentity.Check(ds.Manifest.SupervisorPID, recorded); v == procidentity.Gone || v == procidentity.Different {
 			return fmt.Errorf("session %s supervisor identity no longer matches its manifest", ds.Manifest.SessionID)
 		}
 	}

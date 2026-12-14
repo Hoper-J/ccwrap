@@ -24,7 +24,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/control"
 	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/profiles"
 	"github.com/Hoper-J/ccwrap/internal/profiletest"
 	"github.com/Hoper-J/ccwrap/internal/projects"
@@ -228,12 +228,12 @@ func startSession(t *testing.T, paths app.Paths, id, projectDir string) (stop fu
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := procmeta.CurrentStartToken()
+	identity, err := procidentity.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := manifest.Write(manifest.Path(sp.RuntimeDir), model.SessionManifest{
-		SessionID: id, CreatedAt: sess.CreatedAt, State: sess.State, SupervisorPID: os.Getpid(), SupervisorStartToken: token,
+		SessionID: id, CreatedAt: sess.CreatedAt, State: sess.State, SupervisorPID: os.Getpid(), SupervisorIdentity: identity,
 		ControlSocket: sp.SocketPath, ProxyListenAddr: sess.ProxyListenAddr, ProjectDir: projectDir,
 	}); err != nil {
 		t.Fatal(err)
@@ -453,12 +453,12 @@ func fakeSession(t *testing.T, paths app.Paths, id, projectDir, claudeSession st
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	token, err := procmeta.CurrentStartToken()
+	identity, err := procidentity.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := manifest.Write(manifest.Path(sp.RuntimeDir), model.SessionManifest{
-		SessionID: id, CreatedAt: now, State: model.StateActive, SupervisorPID: os.Getpid(), SupervisorStartToken: token,
+		SessionID: id, CreatedAt: now, State: model.StateActive, SupervisorPID: os.Getpid(), SupervisorIdentity: identity,
 		ControlSocket: sp.SocketPath, ProjectDir: projectDir,
 	}); err != nil {
 		t.Fatal(err)
@@ -698,12 +698,12 @@ func startLegacySession(t *testing.T, paths app.Paths, id string) {
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	token, err := procmeta.CurrentStartToken()
+	identity, err := procidentity.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := manifest.Write(manifest.Path(sp.RuntimeDir), model.SessionManifest{
-		SessionID: id, CreatedAt: time.Now(), State: model.StateActive, SupervisorPID: os.Getpid(), SupervisorStartToken: token,
+		SessionID: id, CreatedAt: time.Now(), State: model.StateActive, SupervisorPID: os.Getpid(), SupervisorIdentity: identity,
 		ControlSocket: sp.SocketPath,
 	}); err != nil {
 		t.Fatal(err)

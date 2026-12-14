@@ -23,7 +23,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/preflight"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/projects"
 	"github.com/Hoper-J/ccwrap/internal/settings"
 	"github.com/Hoper-J/ccwrap/internal/supervisor"
@@ -440,16 +440,16 @@ func (l *sessionLauncher) SpawnChild() error {
 	return nil
 }
 
-// Attach registers the child PID + start token with the supervisor
-// and refreshes the manifest with the now-known ClaudePID.
+// Attach registers the child's PID and process identity with the
+// supervisor and refreshes the manifest with the now-known ClaudePID.
 func (l *sessionLauncher) Attach() error {
-	token, tokErr := procmeta.StartToken(l.cmd.Process.Pid)
-	if tokErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: unable to capture Claude start token; session lifecycle will fall back to PID-only checks: %v\n", tokErr)
+	identity, idErr := procidentity.Of(l.cmd.Process.Pid)
+	if idErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: unable to read Claude Code's process identity; session lifecycle will fall back to PID-only checks: %v\n", idErr)
 	}
 	if err := l.client.Attach(l.ctx, l.sessionID, model.SessionAttachRequest{
-		ClaudePID:        l.cmd.Process.Pid,
-		ClaudeStartToken: token,
+		ClaudePID:      l.cmd.Process.Pid,
+		ClaudeIdentity: identity,
 	}); err != nil {
 		return err
 	}
@@ -601,17 +601,20 @@ func writeManifest(sessionDir, controlSocket string, sess *model.Session, eg mod
 	if sess == nil {
 		return fmt.Errorf("nil session")
 	}
-	startToken, err := procmeta.CurrentStartToken()
+	identity, err := procidentity.Current()
 	if err != nil {
-		return fmt.Errorf("resolve supervisor start token: %w", err)
+		return fmt.Errorf("resolve supervisor process identity: %w", err)
 	}
+	// SupervisorStartToken stays empty on purpose: an older ccwrap removes the
+	// runtime of a session whose token it cannot reproduce
+	// (model.SessionManifest.RecordedSupervisorIdentity).
 	m := model.SessionManifest{
 		SessionID:                          sess.ID,
 		CreatedAt:                          sess.CreatedAt,
 		UpdatedAt:                          time.Now(),
 		State:                              sess.State,
 		SupervisorPID:                      os.Getpid(),
-		SupervisorStartToken:               startToken,
+		SupervisorIdentity:                 identity,
 		ClaudePID:                          sess.ClaudePID,
 		Name:                               sess.Name,
 		ProjectDir:                         sess.ProjectDir,

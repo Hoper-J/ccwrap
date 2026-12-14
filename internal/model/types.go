@@ -255,7 +255,7 @@ type Session struct {
 	SupervisorPID                      int               `json:"supervisor_pid,omitempty"`
 	LauncherPID                        int               `json:"launcher_pid,omitempty"`
 	ClaudePID                          int               `json:"claude_pid,omitempty"`
-	ClaudeStartToken                   string            `json:"claude_start_token,omitempty"`
+	ClaudeIdentity                     string            `json:"claude_identity,omitempty"`
 	ProxyListenAddr                    string            `json:"proxy_listen_addr"`
 	APIBaseURL                         string            `json:"api_base_url,omitempty"`
 	RouteClass                         RouteClass        `json:"route_class,omitempty"`
@@ -434,8 +434,8 @@ type SessionRouteRequest struct {
 }
 
 type SessionAttachRequest struct {
-	ClaudePID        int    `json:"claude_pid"`
-	ClaudeStartToken string `json:"claude_start_token,omitempty"`
+	ClaudePID      int    `json:"claude_pid"`
+	ClaudeIdentity string `json:"claude_identity,omitempty"`
 }
 
 type SessionCloseRequest struct {
@@ -656,7 +656,8 @@ type SessionManifest struct {
 	UpdatedAt                          time.Time         `json:"updated_at"`
 	State                              SessionState      `json:"state"`
 	SupervisorPID                      int               `json:"supervisor_pid"`
-	SupervisorStartToken               string            `json:"supervisor_start_token,omitempty"`
+	SupervisorIdentity                 string            `json:"supervisor_identity,omitempty"`
+	SupervisorStartToken               string            `json:"supervisor_start_token,omitempty"` // read only: see RecordedSupervisorIdentity
 	ClaudePID                          int               `json:"claude_pid,omitempty"`
 	Name                               string            `json:"name,omitempty"`
 	ProjectDir                         string            `json:"project_dir,omitempty"`
@@ -680,6 +681,23 @@ type SessionManifest struct {
 	ModelAliasSource                   string            `json:"model_alias_source,omitempty"`
 	ModelAliasProviderModelPassthrough bool              `json:"model_alias_provider_model_passthrough,omitempty"`
 	ModelAliasFingerprint              string            `json:"model_alias_fingerprint,omitempty"`
+}
+
+// RecordedSupervisorIdentity is what to check SupervisorPID against
+// (procidentity.Check) to tell whether the session's owner still runs:
+// SupervisorIdentity, the supervisor's process identity, or for a session
+// that ccwrap up to 0.2.1 started, its SupervisorStartToken.
+//
+// That token is only ever read. On macOS it is text that follows the locale
+// and timezone of whoever recorded it, and every one of those releases
+// removes the runtime of a session whose token it cannot reproduce, as a
+// reused pid, while it goes by the pid alone when the token is empty. So a
+// manifest written today leaves it empty and carries SupervisorIdentity.
+func (m SessionManifest) RecordedSupervisorIdentity() string {
+	if m.SupervisorIdentity != "" {
+		return m.SupervisorIdentity
+	}
+	return m.SupervisorStartToken
 }
 
 type DiscoveredSession struct {

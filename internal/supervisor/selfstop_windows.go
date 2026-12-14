@@ -8,6 +8,7 @@ import (
 
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/procgroup"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 )
 
 // stopSelf asks the session's Claude Code to exit by itself. Windows has no
@@ -22,7 +23,7 @@ func (s *Supervisor) stopSelf() error {
 		if sess.State == model.StateEnded || sess.ClaudePID <= 0 {
 			continue
 		}
-		if _, match, err := procmetaMatches(sess.ClaudePID, sess.ClaudeStartToken); err != nil || !match {
+		if procidentity.Check(sess.ClaudePID, sess.ClaudeIdentity) != procidentity.Same {
 			continue
 		}
 		if interruptGroup() == nil {

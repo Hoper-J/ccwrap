@@ -17,7 +17,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/modelalias"
 	"github.com/Hoper-J/ccwrap/internal/preflight"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/profiles"
 	"github.com/Hoper-J/ccwrap/internal/supervisor"
 	"github.com/Hoper-J/ccwrap/internal/testutil"
@@ -54,17 +54,17 @@ func TestVerifyStopTargetAcceptsLiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	startToken, err := procmeta.CurrentStartToken()
+	identity, err := procidentity.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ds := model.DiscoveredSession{
 		Manifest: model.SessionManifest{
-			SessionID:            sess.ID,
-			ControlSocket:        paths.SocketPath,
-			SupervisorPID:        sess.SupervisorPID,
-			SupervisorStartToken: startToken,
-			ProxyListenAddr:      sess.ProxyListenAddr,
+			SessionID:          sess.ID,
+			ControlSocket:      paths.SocketPath,
+			SupervisorPID:      sess.SupervisorPID,
+			SupervisorIdentity: identity,
+			ProxyListenAddr:    sess.ProxyListenAddr,
 		},
 		Reachable: true,
 	}
@@ -116,14 +116,17 @@ func TestVerifyStopTargetRejectsSupervisorPIDMismatch(t *testing.T) {
 	}
 }
 
-func TestVerifyStopTargetRejectsSupervisorStartTokenMismatch(t *testing.T) {
+// stopTargetWith is a reachable session whose supervisor is this test
+// process, with what a manifest recorded for it.
+func stopTargetWith(t *testing.T, name string, record func(*model.SessionManifest)) (model.DiscoveredSession, func()) {
+	t.Helper()
 	paths := testutil.ShortAppPaths(t, "c.sock")
 	srv, err := supervisor.New(paths, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 	go func() { _ = srv.Run(ctx) }()
 	client := control.NewClient(paths.SocketPath)
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -131,30 +134,57 @@ func TestVerifyStopTargetRejectsSupervisorStartTokenMismatch(t *testing.T) {
 	if err := waitForControl(waitCtx, client); err != nil {
 		t.Fatal(err)
 	}
-	sess, err := client.CreateSession(context.Background(), model.SessionCreateRequest{LauncherPID: os.Getpid(), Name: "verify-stop-token-mismatch"})
+	sess, err := client.CreateSession(context.Background(), model.SessionCreateRequest{LauncherPID: os.Getpid(), Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ds := model.DiscoveredSession{
 		Manifest: model.SessionManifest{
-			SessionID:            sess.ID,
-			ControlSocket:        paths.SocketPath,
-			SupervisorPID:        sess.SupervisorPID,
-			SupervisorStartToken: "definitely-not-the-current-process",
-			ProxyListenAddr:      sess.ProxyListenAddr,
+			SessionID:       sess.ID,
+			ControlSocket:   paths.SocketPath,
+			SupervisorPID:   sess.SupervisorPID,
+			ProxyListenAddr: sess.ProxyListenAddr,
 		},
 		Reachable: true,
 	}
+	record(&ds.Manifest)
+	return ds, func() {
+		if err := srv.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A supervisor pid that carries another process's identity was reused: the
+// session to stop is not the one the manifest describes.
+func TestVerifyStopTargetRejectsAReusedSupervisorPID(t *testing.T) {
+	another, err := procidentity.Of(os.Getppid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, shutdown := stopTargetWith(t, "verify-stop-reused-pid", func(m *model.SessionManifest) { m.SupervisorIdentity = another })
 	err = verifyStopTarget(ds)
 	if err == nil {
-		t.Fatal("expected supervisor start token mismatch to fail")
+		t.Fatal("expected a reused supervisor pid to fail")
 	}
 	if !strings.Contains(err.Error(), "identity no longer matches") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if err := srv.Shutdown(context.Background()); err != nil {
-		t.Fatal(err)
+	shutdown()
+}
+
+// The start token of a ccwrap up to 0.2.1 follows the locale and timezone of
+// whoever recorded it, so text this process does not reproduce says nothing
+// about the supervisor. `ccwrap stop` from another terminal used to be
+// refused over it; the supervisor's own answer on the control socket decides.
+func TestVerifyStopTargetAcceptsASupervisorItCannotTellApart(t *testing.T) {
+	ds, shutdown := stopTargetWith(t, "verify-stop-legacy-token", func(m *model.SessionManifest) {
+		m.SupervisorStartToken = "ps:Thu Jan 1 00:00:00 1970"
+	})
+	if err := verifyStopTarget(ds); err != nil {
+		t.Fatalf("a session whose supervisor answers for it should verify: %v", err)
 	}
+	shutdown()
 }
 
 func TestParseLaunchArgsPassesClaudeShortFlagWithoutDoubleDash(t *testing.T) {
@@ -854,7 +884,7 @@ func TestStopGCMessagesUseShortID(t *testing.T) {
 // runClaude) reaps the runtime dir — including the per-session bodies/
 // subdir — of a session whose supervisor is no longer live, while a
 // live session's bodies/ is left intact. It exercises the real startup
-// entry helper and the real liveness signal (empty start-token + a live
+// entry helper and the real liveness signal (no identity recorded + a live
 // SupervisorPID ⇒ not stale; invalid pid ⇒ dead).
 func TestSweepOrphanSessionsRemovesDeadBodiesDir(t *testing.T) {
 	tmp := t.TempDir()
@@ -895,7 +925,7 @@ func TestSweepOrphanSessionsRemovesDeadBodiesDir(t *testing.T) {
 		CreatedAt:     time.Now(),
 		UpdatedAt:     time.Now(),
 		State:         model.StateActive,
-		SupervisorPID: os.Getpid(), // empty token + live pid ⇒ still live
+		SupervisorPID: os.Getpid(), // nothing recorded + live pid ⇒ still live
 		ControlSocket: filepath.Join(liveDir, "control.sock"),
 	}); err != nil {
 		t.Fatalf("write live manifest: %v", err)

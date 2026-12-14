@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,26 +11,32 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/app"
 	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
-func TestScanMarksPIDReuseAsStale(t *testing.T) {
-	tmp := t.TempDir()
-	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-	sessionID := "sess-reused"
-	sessionDir := paths.SessionDir(sessionID)
+// writeSupervisor publishes a manifest whose supervisor is pid with what was
+// recorded for it, and returns the session's runtime dir.
+func writeSupervisor(t *testing.T, paths app.Paths, id string, pid int, record func(*model.SessionManifest)) string {
+	t.Helper()
+	dir := paths.SessionDir(id)
 	m := model.SessionManifest{
-		SessionID:            sessionID,
-		CreatedAt:            time.Now(),
-		UpdatedAt:            time.Now(),
-		State:                model.StateActive,
-		SupervisorPID:        os.Getpid(),
-		SupervisorStartToken: "definitely-not-the-current-process",
-		ControlSocket:        filepath.Join(sessionDir, "control.sock"),
+		SessionID:     id,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
+		State:         model.StateActive,
+		SupervisorPID: pid,
+		ControlSocket: filepath.Join(dir, "control.sock"),
 	}
-	if err := manifest.Write(manifest.Path(sessionDir), m); err != nil {
+	record(&m)
+	if err := manifest.Write(manifest.Path(dir), m); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
+	return dir
+}
+
+func scanOne(t *testing.T, paths app.Paths) model.DiscoveredSession {
+	t.Helper()
 	sessions, err := Scan(paths)
 	if err != nil {
 		t.Fatalf("Scan() error = %v", err)
@@ -37,11 +44,82 @@ func TestScanMarksPIDReuseAsStale(t *testing.T) {
 	if len(sessions) != 1 {
 		t.Fatalf("Scan() sessions = %d, want 1", len(sessions))
 	}
-	if !sessions[0].Stale {
-		t.Fatalf("session should be stale when supervisor start token mismatches")
+	return sessions[0]
+}
+
+// A pid that carries another process's identity was reused: the supervisor
+// it named has ended.
+func TestScanMarksPIDReuseAsStale(t *testing.T) {
+	tmp := t.TempDir()
+	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
+	another, err := procidentity.Of(os.Getppid())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(sessions[0].Error, "pid reused") {
-		t.Fatalf("stale error = %q, want pid reused", sessions[0].Error)
+	writeSupervisor(t, paths, "sess-reused", os.Getpid(), func(m *model.SessionManifest) { m.SupervisorIdentity = another })
+	ds := scanOne(t, paths)
+	if !ds.Stale {
+		t.Fatalf("a supervisor pid with another process's identity should be stale")
+	}
+	if !strings.Contains(ds.Error, "pid reused") {
+		t.Fatalf("stale error = %q, want pid reused", ds.Error)
+	}
+}
+
+// What this observer cannot tell to be another process is not stale, and
+// Cleanup leaves it alone: the start token of a ccwrap up to 0.2.1 whose
+// text this process does not reproduce (it follows the recorder's locale and
+// timezone), and a record in a form it does not know. Calling those "pid
+// reused" removed the runtime dirs of running sessions.
+func TestScanLeavesASupervisorItCannotTellApart(t *testing.T) {
+	for name, record := range map[string]func(*model.SessionManifest){
+		"a start token in another environment's text": func(m *model.SessionManifest) {
+			m.SupervisorStartToken = "ps:Thu Jan 1 00:00:00 1970"
+		},
+		"a record in an unknown form": func(m *model.SessionManifest) {
+			m.SupervisorIdentity = "definitely-not-the-current-process"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
+			dir := writeSupervisor(t, paths, "sess-uncertain", os.Getpid(), record)
+			if ds := scanOne(t, paths); ds.Stale {
+				t.Fatalf("a running supervisor was called stale: %q", ds.Error)
+			}
+			removed, err := Cleanup(paths)
+			if err != nil || len(removed) != 0 {
+				t.Fatalf("Cleanup() = %v, %v, want nothing removed", removed, err)
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Fatalf("the running session's runtime was removed: %v", err)
+			}
+		})
+	}
+}
+
+// A supervisor whose pid nobody holds has ended, whatever was recorded for
+// it and however this observer would read that.
+func TestScanMarksAnExitedSupervisorStaleWhateverWasRecorded(t *testing.T) {
+	// The test binary, asked to run no tests, exits at once.
+	exited := exec.Command(os.Args[0], "-test.run=^$")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	for name, record := range map[string]func(*model.SessionManifest){
+		"an identity":      func(m *model.SessionManifest) { m.SupervisorIdentity = "definitely-not-the-current-process" },
+		"a start token":    func(m *model.SessionManifest) { m.SupervisorStartToken = "ps:Thu Jan 1 00:00:00 1970" },
+		"nothing recorded": func(*model.SessionManifest) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
+			writeSupervisor(t, paths, "sess-exited", exited.Process.Pid, record)
+			ds := scanOne(t, paths)
+			if !ds.Stale || !strings.Contains(ds.Error, "not running") {
+				t.Fatalf("Scan() = stale %v, %q; want stale, not running", ds.Stale, ds.Error)
+			}
+		})
 	}
 }
 
@@ -86,7 +164,7 @@ func TestCleanupWithEmptyManifestSessionIDDoesNotRemoveSessionsRoot(t *testing.T
 // <RuntimeDir>/sessions/<id> dir for a dead session, so the per-session
 // bodies/ subdir (<sessionRuntimeDir>/bodies/) is swept for free, while
 // a live session's bodies/ is untouched. Liveness is the real staleState
-// signal: empty start-token + a live SupervisorPID ⇒ not stale.
+// signal: no identity recorded + a live SupervisorPID ⇒ not stale.
 func TestCleanupSweepsBodiesDirOfDeadSession(t *testing.T) {
 	tmp := t.TempDir()
 	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
@@ -127,7 +205,7 @@ func TestCleanupSweepsBodiesDirOfDeadSession(t *testing.T) {
 		CreatedAt:     time.Now(),
 		UpdatedAt:     time.Now(),
 		State:         model.StateActive,
-		SupervisorPID: os.Getpid(), // empty token + live pid ⇒ staleState() not stale
+		SupervisorPID: os.Getpid(), // nothing recorded + live pid ⇒ staleState() not stale
 		ControlSocket: filepath.Join(liveDir, "control.sock"),
 	}
 	if err := manifest.Write(manifest.Path(liveDir), liveManifest); err != nil {

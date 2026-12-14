@@ -8,7 +8,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 )
 
 // Closing the job ends the child: what happens to Claude Code when ccwrap
@@ -77,7 +77,7 @@ func TestBindChildLifetimeLeavesGrandchildrenRunning(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("child still running 10s after its job closed")
 	}
-	if !procmeta.Exists(gpid) {
+	if procidentity.Check(gpid, "") == procidentity.Gone {
 		t.Fatal("the child's own child ended with the job")
 	}
 }

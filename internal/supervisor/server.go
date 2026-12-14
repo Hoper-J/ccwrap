@@ -26,7 +26,7 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/modelalias"
 	"github.com/Hoper-J/ccwrap/internal/preflight"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/profileapi"
 	"github.com/Hoper-J/ccwrap/internal/settings"
 	"github.com/Hoper-J/ccwrap/internal/ui"
@@ -41,8 +41,6 @@ const (
 )
 
 var errSingleSessionSupervisor = errors.New("single-session supervisor already has a session")
-
-var procmetaMatches = procmeta.Matches
 
 // sseWriteTimeout ends an event stream whose client stopped reading: each
 // write must finish within it. Keep-alive pings every 15s keep a reading
@@ -1042,7 +1040,7 @@ func (s *Supervisor) attachSession(id string, req model.SessionAttachRequest) er
 	now := time.Now()
 	sess.mu.Lock()
 	sess.public.ClaudePID = req.ClaudePID
-	sess.public.ClaudeStartToken = req.ClaudeStartToken
+	sess.public.ClaudeIdentity = req.ClaudeIdentity
 	sess.public.State = model.StateAttached
 	sess.public.UpdatedAt = now
 	sess.mu.Unlock()
@@ -1467,19 +1465,10 @@ func (s *Supervisor) updateSessionLifecycle() {
 		if public.ClaudePID <= 0 || public.State == model.StateEnded {
 			continue
 		}
-		gone := false
-		if public.ClaudeStartToken != "" {
-			exists, match, err := procmetaMatches(public.ClaudePID, public.ClaudeStartToken)
-			switch {
-			case err == nil:
-				gone = !exists || !match
-			case !procmeta.Exists(public.ClaudePID):
-				gone = true
-			}
-		} else if !procmeta.Exists(public.ClaudePID) {
-			gone = true
-		}
-		if gone {
+		// Uncertain leaves the session open: a pid that still runs, and that
+		// nothing shows to be another process, is taken for Claude Code.
+		switch procidentity.Check(public.ClaudePID, public.ClaudeIdentity) {
+		case procidentity.Gone, procidentity.Different:
 			_ = s.closeSession(public.ID, "claude process exited")
 		}
 	}

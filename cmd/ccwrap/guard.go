@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 )
 
 // guardPipe is the write end of the pipe the guard process reads. It stays
@@ -23,7 +23,7 @@ var guardPipe *os.File
 // p still runs: macOS and the BSDs have no Pdeathsig. The guard runs in a
 // session of its own, out of reach of the terminal's signals.
 func startGuard(p *os.Process) error {
-	token, err := procmeta.StartToken(p.Pid)
+	identity, err := procidentity.Of(p.Pid)
 	if err != nil {
 		return err
 	}
@@ -36,7 +36,7 @@ func startGuard(p *os.Process) error {
 		return err
 	}
 	defer r.Close()
-	cmd := exec.Command(exe, guardCommand, strconv.Itoa(p.Pid), token)
+	cmd := exec.Command(exe, guardCommand, strconv.Itoa(p.Pid), identity)
 	cmd.Stdin = r
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -48,11 +48,10 @@ func startGuard(p *os.Process) error {
 	return nil
 }
 
-// runGuard is `ccwrap __guard PID START-TOKEN`, the process startGuard
-// starts.
+// runGuard is `ccwrap __guard PID IDENTITY`, the process startGuard starts.
 func runGuard(args []string) error {
 	if len(args) != 2 {
-		return fmt.Errorf("usage: ccwrap %s PID START-TOKEN", guardCommand)
+		return fmt.Errorf("usage: ccwrap %s PID IDENTITY", guardCommand)
 	}
 	pid, err := strconv.Atoi(args[0])
 	if err != nil {
@@ -64,20 +63,20 @@ func runGuard(args []string) error {
 
 // guardClaude waits until ccwrap is gone, which EOF on ccwrap tells, and
 // then ends Claude Code if it still runs: SIGTERM, as Pdeathsig sends on
-// Linux, and SIGKILL if it still runs grace later. The start token keeps a
-// pid that now names another process safe.
-func guardClaude(ccwrap io.Reader, pid int, token string, grace time.Duration) {
+// Linux, and SIGKILL if it still runs grace later. Its process identity
+// keeps a pid that now names another process safe: the guard signals only
+// what it can tell is still Claude Code.
+func guardClaude(ccwrap io.Reader, pid int, identity string, grace time.Duration) {
 	_, _ = io.Copy(io.Discard, ccwrap)
 	running := func() bool {
-		_, match, err := procmeta.Matches(pid, token)
-		return err == nil && match
+		return procidentity.Check(pid, identity) == procidentity.Same
 	}
 	if !running() {
 		return
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for deadline := time.Now().Add(grace); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if !procmeta.Exists(pid) {
+		if v := procidentity.Check(pid, identity); v == procidentity.Gone || v == procidentity.Different {
 			return
 		}
 	}

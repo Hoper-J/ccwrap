@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/Hoper-J/ccwrap/internal/model"
-	"github.com/Hoper-J/ccwrap/internal/procmeta"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
@@ -40,11 +40,11 @@ func startStopSession(t *testing.T) (*Supervisor, *exec.Cmd) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = claude.Process.Kill() })
-	token, err := procmeta.StartToken(claude.Process.Pid)
+	identity, err := procidentity.Of(claude.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sv.attachSession("stop-1", model.SessionAttachRequest{ClaudePID: claude.Process.Pid, ClaudeStartToken: token}); err != nil {
+	if err := sv.attachSession("stop-1", model.SessionAttachRequest{ClaudePID: claude.Process.Pid, ClaudeIdentity: identity}); err != nil {
 		t.Fatal(err)
 	}
 	return sv, claude
