@@ -737,12 +737,13 @@ func (r *running) listed(t *testing.T, what string, match func(map[string]map[st
 // is then dropped.
 func TestSessionListHidesLegacyAndKeepsEndedForAWhile(t *testing.T) {
 	paths := testutil.ShortAppPaths(t, "ui.sock")
+	gone := exitedPID(t)
 	startLegacySession(t, paths, "cccc000000000003")
 	stopA := startSession(t, paths, "aaaa000000000001", t.TempDir())
 	_ = startSession(t, paths, "bbbb000000000002", t.TempDir())
 	srv := New(Options{
 		Paths: paths, Version: "test", Exe: "/usr/local/bin/ccwrap", Logger: log.New(io.Discard, "", 0),
-		IdleTimeout: time.Hour, PollInterval: 30 * time.Millisecond, EndedRetention: 600 * time.Millisecond,
+		IdleTimeout: time.Hour, PollInterval: 30 * time.Millisecond, EndedRetention: 2 * time.Second,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -770,6 +771,7 @@ func TestSessionListHidesLegacyAndKeepsEndedForAWhile(t *testing.T) {
 	}
 	// A session whose process went away.
 	stopA()
+	supervisorExited(t, paths, "aaaa000000000001", gone)
 	byID = r.listed(t, "both ended", func(m map[string]map[string]any) bool {
 		return m["aaaa000000000001"]["state"] == "ended" && m["bbbb000000000002"]["state"] == "ended"
 	})
@@ -779,6 +781,245 @@ func TestSessionListHidesLegacyAndKeepsEndedForAWhile(t *testing.T) {
 		}
 	}
 	r.listed(t, "ended sessions dropped", func(m map[string]map[string]any) bool { return len(m) == 0 })
+}
+
+// exitedPID is the pid of a process that has ended: the test binary, asked
+// to run no tests, exits at once. It is not reaped until the test is over, so
+// that no other process can take the pid meanwhile.
+func exitedPID(t *testing.T) int {
+	t.Helper()
+	exited := exec.Command(os.Args[0], "-test.run=^$")
+	if err := exited.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exited.Wait() })
+	for deadline := time.Now().Add(30 * time.Second); procidentity.Check(exited.Process.Pid, "") != procidentity.Gone; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the helper process did not exit")
+		}
+	}
+	return exited.Process.Pid
+}
+
+// supervisorExited rewrites session id's manifest to name pid, a process
+// that has ended, as its supervisor: what a crash leaves. The test's
+// supervisors run inside the test process, which outlives them.
+func supervisorExited(t *testing.T, paths app.Paths, id string, pid int) {
+	t.Helper()
+	path := manifest.Path(paths.SessionPaths(id).RuntimeDir)
+	m, err := manifest.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SupervisorPID = pid
+	// The service under test reads this file on every poll, and Windows
+	// refuses to replace a file someone has open: try again past that moment.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if err = manifest.Write(path, m); err == nil || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A session that stops answering while its supervisor's process is still
+// there has not ended: it keeps its row, marked unreachable, and its API says
+// why it cannot be reached. Once the supervisor is known to be gone, the row
+// is an ended session's.
+func TestSessionThatStopsAnsweringIsUnreachableNotEnded(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "ui.sock")
+	const id = "aaaa000000000001"
+	stop := startSession(t, paths, id, t.TempDir())
+	r := startUI(t, paths, nil, time.Hour)
+	before := r.listed(t, "the session", func(m map[string]map[string]any) bool { return m[id] != nil })[id]
+	was := before["state"]
+	if was == "ended" || before["health"] != "ok" {
+		t.Fatalf("the session to begin with: %v", before)
+	}
+
+	stop() // the supervisor is gone; the process it ran in, and its manifest, are not
+	row := r.listed(t, "unreachable", func(m map[string]map[string]any) bool { return m[id]["unreachable"] == true })[id]
+	if row["state"] != was || row["ended_at"] != nil || row["health"] != "warn" || row["display"].(map[string]any)["badge"] != "unreachable" {
+		t.Fatalf("a session that stopped answering: %v", row)
+	}
+	status, out := r.http(t, "GET", "/api/v1/sessions/"+id+"/session", "", nil)
+	if message, _ := out["error"].(map[string]any)["message"].(string); status != 503 || code(out) != "session_unreachable" || !strings.Contains(message, "session "+id+" is not answering: control socket") {
+		t.Fatalf("its API: %d %v", status, out)
+	}
+
+	supervisorExited(t, paths, id, exitedPID(t))
+	row = r.listed(t, "ended", func(m map[string]map[string]any) bool { return m[id]["state"] == "ended" })[id]
+	// It ends with the health it last reported, not the one shown while it
+	// was out of reach.
+	if row["unreachable"] != nil || row["ended_at"] == nil || row["display"].(map[string]any)["badge"] != nil || row["health"] != "ok" {
+		t.Fatalf("a session whose supervisor is gone: %v", row)
+	}
+	if status, out := r.http(t, "GET", "/api/v1/sessions/"+id+"/session", "", nil); status != 404 || code(out) != "no_session" {
+		t.Fatalf("its API once it ended: %d %v", status, out)
+	}
+}
+
+// A scan that fails has found nothing out. The sessions listed keep their
+// rows, marked unreachable; none of them is ended on the strength of it.
+func TestSessionsKeepTheirRowsWhenAScanFails(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "ui.sock")
+	const id = "aaaa000000000001"
+	startSession(t, paths, id, t.TempDir())
+	r := startUI(t, paths, nil, time.Hour)
+	before := r.listed(t, "the session", func(m map[string]map[string]any) bool { return m[id] != nil })[id]
+
+	// A runtime dir other users can write to is one discovery refuses to read.
+	testutil.MakeWritableByOthers(t, paths.RuntimeDir)
+	row := r.listed(t, "unreachable", func(m map[string]map[string]any) bool { return m[id]["unreachable"] == true })[id]
+	if row["state"] != before["state"] || row["ended_at"] != nil {
+		t.Fatalf("a session the service could not look for: %v", row)
+	}
+	if !testutil.HasUnixPermissions() {
+		return
+	}
+	if err := os.Chmod(paths.RuntimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row = r.listed(t, "answering again", func(m map[string]map[string]any) bool { return m[id] != nil && m[id]["unreachable"] == nil })[id]
+	if row["state"] != before["state"] || row["health"] != before["health"] || row["ended_at"] != nil {
+		t.Fatalf("the session once scans work again: %v", row)
+	}
+}
+
+// An edit to a profile says of a session it could not reach that the session
+// is not answering; "no longer running" is for a session that is gone.
+func TestProfileEditSaysWhyASessionWasNotReached(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "ui.sock")
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.StateDir, "profiles.json"), []byte(`{"default":"gw","profiles":{"gw":{"provider":"Gateway","base_url":"https://gw.example","auth":{"mode":"ccwrap_bearer","key":"k"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const id = "aaaa000000000001"
+	stop := startSession(t, paths, id, t.TempDir())
+	if err := control.NewClient(paths.SessionPaths(id).SocketPath).SetRoute(context.Background(), id, model.SessionRouteRequest{
+		APIBaseURL: "https://gw.example/", RouteClass: model.RouteClassThirdPartyHidden, ActiveProfileName: "gw", FailPolicy: model.FailClosed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := startUI(t, paths, nil, time.Hour)
+	r.listed(t, "the session", func(m map[string]map[string]any) bool { return m[id]["profile"] == "gw" })
+	stop() // the supervisor is gone; the process it ran in, and its manifest, are not
+	r.listed(t, "unreachable", func(m map[string]map[string]any) bool { return m[id]["unreachable"] == true })
+
+	status, out := r.write(t, "PATCH", "/api/v1/profiles/gw", `{"provider":"Gateway 2"}`)
+	applied, _ := out["applied"].([]any)
+	if status != 200 || len(applied) != 1 {
+		t.Fatalf("edit: %d %v", status, out)
+	}
+	a := applied[0].(map[string]any)
+	if message, _ := a["message"].(string); a["session_id"] != id || a["result"] != "unreachable" || !strings.Contains(message, "session "+id+" is not answering") {
+		t.Fatalf("applied: %v", a)
+	}
+}
+
+// A session that said it ended and then stopped answering has ended: that is
+// how every session leaves, its supervisor's process outliving the control
+// socket for a moment. It never shows as unreachable on the way.
+func TestSessionThatSaidItEndedIsEndedWhenItStopsAnswering(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "ui.sock")
+	const id = "aaaa000000000001"
+	stop := startSession(t, paths, id, t.TempDir())
+	// The list is refreshed only when this test asks for it, so that nothing
+	// summarizes the session between its last word and its silence.
+	srv := New(Options{
+		Paths: paths, Version: "test", Exe: "/usr/local/bin/ccwrap", Logger: log.New(io.Discard, "", 0),
+		IdleTimeout: time.Hour, PollInterval: time.Hour,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = srv.Serve(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	var r *running
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if info, ok := Running(context.Background(), paths); ok {
+			r = &running{srv: srv, info: info, done: done}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ui service did not start")
+		}
+	}
+	list := func() map[string]any {
+		t.Helper()
+		_, out := r.http(t, "GET", "/api/v1/sessions", "", nil)
+		for _, v := range out["sessions"].([]any) {
+			if sum := v.(map[string]any); sum["id"] == id {
+				return sum
+			}
+		}
+		t.Fatalf("the session is not listed: %v", out)
+		return nil
+	}
+	if row := list(); row["state"] == "ended" {
+		t.Fatalf("the session: %v", row)
+	}
+
+	// Follow the page's event stream until the session's own events come
+	// through it, then let the session end.
+	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer scancel()
+	req, _ := http.NewRequestWithContext(sctx, "GET", r.info.URL()+"api/v1/events", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	events := make(chan string, 64)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			if typ, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
+				events <- typ
+			}
+		}
+	}()
+	seen := func(typ string, within time.Duration) bool {
+		timeout := time.After(within)
+		for {
+			select {
+			case got := <-events:
+				if got == typ {
+					return true
+				}
+			case <-timeout:
+				return false
+			case <-sctx.Done():
+				return false
+			}
+		}
+	}
+	relayed := false
+	for try := 0; try < 20 && !relayed; try++ {
+		if status, _ := r.write(t, "POST", "/api/v1/sessions/"+id+"/capture", `{"telemetry":`+strconv.FormatBool(try%2 == 0)+`}`); status != 200 {
+			t.Fatalf("capture: %d", status)
+		}
+		relayed = seen("session.updated", 300*time.Millisecond)
+	}
+	if !relayed {
+		t.Fatal("the session's events never reached the page")
+	}
+	if err := control.NewClient(paths.SessionPaths(id).SocketPath).CloseSession(context.Background(), id, model.SessionCloseRequest{Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if !seen("session.ended", 5*time.Second) {
+		t.Fatal("the session's end never reached the page")
+	}
+	stop() // the supervisor is gone; the process it ran in, and its manifest, are not
+
+	row := list()
+	if row["state"] != "ended" || row["ended_at"] == nil || row["unreachable"] != nil {
+		t.Fatalf("a session that said it ended, then stopped answering: %v", row)
+	}
 }
 
 // A session's health and badge come from its open issues.

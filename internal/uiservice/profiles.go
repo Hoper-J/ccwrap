@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Hoper-J/ccwrap/internal/control"
+	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/profileapi"
 	"github.com/Hoper-J/ccwrap/internal/profiles"
@@ -268,9 +269,10 @@ func (s *Server) handleEditProfile(w http.ResponseWriter, r *http.Request) {
 // applyProfile switches each session in ids to profile name again, so it
 // picks up the edit.
 func (s *Server) applyProfile(ctx context.Context, name string, ids []string) []applied {
-	sockets := map[string]string{}
-	for _, ls := range s.liveSessions() {
-		sockets[ls.manifest.SessionID] = ls.manifest.ControlSocket
+	discovered, _ := discovery.Scan(s.opts.Paths)
+	found := map[string]discovery.Session{}
+	for _, ds := range discovered {
+		found[ds.Manifest.SessionID] = ds
 	}
 	out := []applied{}
 	for _, id := range ids {
@@ -279,12 +281,19 @@ func (s *Server) applyProfile(ctx context.Context, name string, ids []string) []
 			Result  string `json:"result"`
 			Message string `json:"message"`
 		}
-		if socket := sockets[id]; socket == "" {
+		ds, there := found[id]
+		switch {
+		case !there || ds.State == discovery.Reclaimable:
 			a.Result, a.Message = "unreachable", "the session is no longer running"
-		} else if err := postJSON(ctx, socket, "/api/v1/profile", map[string]string{"name": name}, &outcome); err != nil {
-			a.Result, a.Message = "unreachable", err.Error()
-		} else {
-			a.Result, a.Message = outcome.Result, outcome.Message
+		case ds.State != discovery.Active:
+			// It may still be running: say why it was not reached.
+			a.Result, a.Message = "unreachable", ds.Err().Error()
+		default:
+			if err := postJSON(ctx, ds.Manifest.ControlSocket, "/api/v1/profile", map[string]string{"name": name}, &outcome); err != nil {
+				a.Result, a.Message = "unreachable", err.Error()
+			} else {
+				a.Result, a.Message = outcome.Result, outcome.Message
+			}
 		}
 		out = append(out, a)
 	}

@@ -36,7 +36,10 @@ type SessionSummary struct {
 	StartedAt       time.Time  `json:"started_at"`
 	EndedAt         *time.Time `json:"ended_at,omitempty"`
 	LastActivityAt  *time.Time `json:"last_activity_at,omitempty"`
-	Display         struct {
+	// Unreachable: the session is still discovered and does not answer, and
+	// nothing shows that it ended. The rest of the summary is its last one.
+	Unreachable bool `json:"unreachable,omitempty"`
+	Display     struct {
 		Title string `json:"title"`
 		// Path is the project folder as shown (~ for home).
 		Path     string `json:"path,omitempty"`
@@ -44,6 +47,9 @@ type SessionSummary struct {
 		Badge    string `json:"badge,omitempty"`
 	} `json:"display"`
 	socket string
+	// reportedHealth is the health an unreachable session last reported;
+	// Health says warn while it is out of reach.
+	reportedHealth string
 }
 
 // liveSession is a discovered session the service can reach.
@@ -53,6 +59,10 @@ type liveSession struct {
 
 func (s *Server) liveSessions() []liveSession {
 	found, _ := discovery.Scan(s.opts.Paths)
+	return activeAmong(found)
+}
+
+func activeAmong(found []discovery.Session) []liveSession {
 	var out []liveSession
 	for _, ds := range found {
 		if ds.State == discovery.Active {
@@ -117,19 +127,20 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSessionAPI forwards /api/v1/sessions/{id}/<rest> to that session's
-// /api/v1/<rest>, for discovered sessions only.
+// /api/v1/<rest>, for discovered sessions only. A session that is there and
+// does not answer is not a missing one: the error says why.
 func (s *Server) handleSessionAPI(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var socket string
-	for _, ls := range s.liveSessions() {
-		if ls.manifest.SessionID == id {
-			socket = ls.manifest.ControlSocket
-		}
-	}
-	if socket == "" {
+	ds, err := discovery.Find(s.opts.Paths, id)
+	if err != nil || ds.Manifest.SessionID != id || ds.State == discovery.Reclaimable {
 		writeAPIError(w, http.StatusNotFound, "no_session", "no running session "+id)
 		return
 	}
+	if err := ds.Err(); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "session_unreachable", err.Error())
+		return
+	}
+	socket := ds.Manifest.ControlSocket
 	rest := r.PathValue("rest")
 	proxy := &httputil.ReverseProxy{
 		Transport:     control.UnixTransport(socket),
@@ -166,6 +177,11 @@ type hub struct {
 	clients   map[chan hubEvent]string // channel → session filter ("" = all)
 	follows   map[string]*follower     // event streams being relayed
 	sessions  []SessionSummary         // the list pages were last told
+	// saidEnded holds the listed sessions whose own event stream said they
+	// ended. Every session then stops answering a moment before its runtime
+	// is removed; for these that silence is the end, not a session out of
+	// reach.
+	saidEnded map[string]bool
 }
 
 type follower struct{ cancel context.CancelFunc }
@@ -177,7 +193,7 @@ type hubEvent struct {
 }
 
 func newHub(s *Server) *hub {
-	return &hub{s: s, clients: map[chan hubEvent]string{}, follows: map[string]*follower{}}
+	return &hub{s: s, clients: map[chan hubEvent]string{}, follows: map[string]*follower{}, saidEnded: map[string]bool{}}
 }
 
 // sessionCount is how many listed sessions are still running.
@@ -216,13 +232,15 @@ func (h *hub) run(ctx context.Context) {
 
 // refresh rediscovers sessions and returns the new list: the sessions found,
 // by start, and for EndedRetention after they end, the ones that ended or
-// went away. A session that does not answer keeps its last summary. It
-// follows the sessions it reached that are not followed yet (new ones, and
-// ones whose stream dropped), and tells pages when the list changed.
+// went away. A session that does not answer keeps its last summary, marked
+// unreachable while it is still discovered and nothing shows that it ended.
+// It follows the sessions it reached that are not followed yet (new ones,
+// and ones whose stream dropped), and tells pages when the list changed.
 func (h *hub) refresh(ctx context.Context) []SessionSummary {
 	h.refreshMu.Lock()
 	defer h.refreshMu.Unlock()
-	live := h.s.liveSessions()
+	discovered, scanErr := discovery.Scan(h.s.opts.Paths)
+	live := activeAmong(discovered)
 	sums := make([]SessionSummary, len(live))
 	results := make([]summaryResult, len(live))
 	var wg sync.WaitGroup
@@ -261,9 +279,32 @@ func (h *hub) refresh(ctx context.Context) []SessionSummary {
 			}
 		}
 	}
+	// silent: discovered, and neither answering nor known to have ended.
+	silent := map[string]bool{}
+	for _, ds := range discovered {
+		if ds.State != discovery.Active && ds.State != discovery.Reclaimable {
+			silent[ds.Manifest.SessionID] = true
+		}
+	}
 	for id, p := range prev {
 		if _, ok := next[id]; ok {
 			continue
+		}
+		// A session that does not answer may still be running, and a scan
+		// that failed found nothing out about any session: such a row stays,
+		// out of reach. Only a supervisor known to have ended, a runtime that
+		// is gone, or a session that said it ended ends its row.
+		if (silent[id] || scanErr != nil) && p.State != string(model.StateEnded) && !h.saidEnded[id] {
+			if !p.Unreachable {
+				p.Unreachable, p.reportedHealth = true, p.Health
+			}
+			p.Health = string(model.HealthWarn)
+			p.Display.Badge = "unreachable"
+			next[id] = p
+			continue
+		}
+		if p.Unreachable {
+			p.Unreachable, p.Health = false, p.reportedHealth
 		}
 		if p.State != string(model.StateEnded) {
 			p.State = string(model.StateEnded)
@@ -276,11 +317,17 @@ func (h *hub) refresh(ctx context.Context) []SessionSummary {
 		next[id] = p
 	}
 	list := make([]SessionSummary, 0, len(next))
-	for _, sum := range next {
+	for id, sum := range next {
 		if sum.State == string(model.StateEnded) && sum.EndedAt != nil && now.Sub(*sum.EndedAt) >= h.s.opts.EndedRetention {
+			delete(next, id)
 			continue
 		}
 		list = append(list, sum)
+	}
+	for id := range h.saidEnded {
+		if _, listed := next[id]; !listed {
+			delete(h.saidEnded, id)
+		}
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if !list[i].StartedAt.Equal(list[j].StartedAt) {
@@ -306,13 +353,14 @@ func (h *hub) refresh(ctx context.Context) []SessionSummary {
 
 // sameSessionStates reports whether two lists hold the same sessions in the
 // same states: what a page's list needs sessions.changed for. Health and
-// badges change with session.updated.
+// badges change with session.updated, which an unreachable session does not
+// send.
 func sameSessionStates(a, b []SessionSummary) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].ID != b[i].ID || a[i].State != b[i].State || a[i].Profile != b[i].Profile {
+		if a[i].ID != b[i].ID || a[i].State != b[i].State || a[i].Profile != b[i].Profile || a[i].Unreachable != b[i].Unreachable {
 			return false
 		}
 	}
@@ -347,6 +395,11 @@ func (h *hub) follow(ctx context.Context, sum SessionSummary, f *follower) {
 		case strings.HasPrefix(line, "event: "):
 			typ = strings.TrimPrefix(line, "event: ")
 		case strings.HasPrefix(line, "data: ") && typ != "" && typ != "hello":
+			if typ == "session.ended" {
+				h.mu.Lock()
+				h.saidEnded[sum.ID] = true
+				h.mu.Unlock()
+			}
 			h.publish(hubEvent{typ: typ, sessionID: sum.ID, data: json.RawMessage(strings.TrimPrefix(line, "data: "))})
 		case line == "":
 			typ = ""

@@ -185,22 +185,31 @@ const routes = ['', '#/', '#/sessions/abc', '#/projects', '#/profiles', '#/profi
 const sessions = [
   { id: 'old', state: 'active', started_at: '2026-10-28T09:00:00Z' },
   { id: 'new', state: 'attached', started_at: '2026-10-28T09:30:00Z' },
+  { id: 'silent', state: 'active', unreachable: true, started_at: '2026-10-28T09:40:00Z' },
   { id: 'ended', state: 'ended', started_at: '2026-10-28T09:45:00Z' },
 ];
-console.log(JSON.stringify({ routes, landing: landingSession(sessions).id, none: landingSession([sessions[2]]) }));
+console.log(JSON.stringify({
+  routes,
+  landing: landingSession(sessions).id,
+  onlySilent: landingSession([sessions[2], sessions[3]]).id,
+  none: landingSession([sessions[3]]),
+}));
 `)
 	var got struct {
-		Routes  []map[string]any
-		Landing string
-		None    any
+		Routes     []map[string]any
+		Landing    string
+		OnlySilent string
+		None       any
 	}
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("%s: %v", out, err)
 	}
 	b, _ := json.Marshal(got.Routes)
 	want := `[{"id":"","view":"session"},{"id":"","view":"session"},{"id":"abc","view":"session"},{"view":"projects"},{"view":"profiles"},{"isNew":true,"name":"","view":"profile"},{"field":"","isNew":false,"name":"deep seek","view":"profile"},{"id":"","view":"session"}]`
-	if string(b) != want || got.Landing != "new" || got.None != nil {
-		t.Fatalf("routes %s, landing %q, none %v", b, got.Landing, got.None)
+	// The page lands on a session that answers when there is one, though a
+	// session out of reach started later; with none that answers, on that one.
+	if string(b) != want || got.Landing != "new" || got.OnlySilent != "silent" || got.None != nil {
+		t.Fatalf("routes %s, landing %q, only a silent one %q, none %v", b, got.Landing, got.OnlySilent, got.None)
 	}
 }
 

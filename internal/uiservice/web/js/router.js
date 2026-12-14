@@ -23,12 +23,16 @@ export function sessionHash(id) { return '#/sessions/' + encodeURIComponent(id);
 export function profileHash(name) { return '#/profiles/' + encodeURIComponent(name); }
 
 // landingSession is the session the bare session route shows: the most
-// recently started one still running, or null for the empty state.
+// recently started one still running, one that answers when there is one, or
+// null for the empty state.
 export function landingSession(sessions) {
   let best = null;
   for (const s of sessions) {
     if (s.state === 'ended') continue;
-    if (!best || Date.parse(s.started_at) > Date.parse(best.started_at)) best = s;
+    const reach = !s.unreachable;
+    const bestReach = best && !best.unreachable;
+    if (!best || (reach && !bestReach) ||
+        (reach === bestReach && Date.parse(s.started_at) > Date.parse(best.started_at))) best = s;
   }
   return best;
 }
