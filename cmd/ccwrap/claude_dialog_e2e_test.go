@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
 // Opt-in acceptance check for the bearer-placeholder contract: an x-api-key
@@ -125,6 +127,7 @@ func TestClaudeDialogE2E_BearerPlaceholderSkipsApprovalDialog(t *testing.T) {
 		script := writeLaunchScript(t, filepath.Join(root, "run-subject.sh"), workDir, []string{
 			"HOME=" + home,
 			"CCWRAP_STATE_DIR=" + stateDir,
+			testutil.HermeticRuntimeEnv(t),
 			// A non-China TZ skips ccwrap's interactive timezone prompt.
 			"TZ=America/Los_Angeles",
 			"DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",

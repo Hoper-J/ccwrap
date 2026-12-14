@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
 // Opt-in check that nothing ccwrap-specific reaches the request Claude Code
@@ -58,7 +60,9 @@ func TestUpstreamRequestHasNoWrapperMarkerE2E(t *testing.T) {
 	cmd := exec.Command(ccwrapBin, "capture", "--headers", "--main-inference", "--no-response",
 		"--timeout", "180s", "--claude-bin", claudeBin, "--", "-p", "Reply with exactly the single word: ok")
 	cmd.Dir = workDir
-	cmd.Env = os.Environ()
+	// Your own HOME, credentials and profiles, but a runtime dir of its own:
+	// the capture has no business among the sessions running here.
+	cmd.Env = append(os.Environ(), testutil.HermeticRuntimeEnv(t))
 	if p := os.Getenv("CCWRAP_E2E_PROFILE"); p != "" {
 		cmd.Env = append(cmd.Env, "CCWRAP_PROFILE="+p)
 	}

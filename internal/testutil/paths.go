@@ -30,13 +30,18 @@ func ShortAppPaths(t testing.TB, socketName string) app.Paths {
 	return paths
 }
 
+// shortTempBase is where short test paths go: unix-socket paths under macOS's
+// own TMPDIR run past sun_path.
+func shortTempBase() string {
+	if runtime.GOOS == "windows" {
+		return os.TempDir()
+	}
+	return "/tmp"
+}
+
 func shortTempDir(t testing.TB, prefix string) string {
 	t.Helper()
-	base := "/tmp"
-	if runtime.GOOS == "windows" {
-		base = os.TempDir()
-	}
-	dir, err := os.MkdirTemp(base, prefix)
+	dir, err := os.MkdirTemp(shortTempBase(), prefix)
 	if err != nil {
 		dir, err = os.MkdirTemp("", prefix)
 		if err != nil {

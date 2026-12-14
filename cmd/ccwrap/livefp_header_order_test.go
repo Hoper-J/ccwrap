@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
 // TestLiveClaudeHeaderWireOrder is the LIVE check that ccwrap forwards the REAL
@@ -113,8 +115,8 @@ func mkLiveHome(t *testing.T, root, name string) string {
 	return home
 }
 
-// runLiveChild runs bin -p in an isolated HOME until sink has a /v1/messages
-// head or 90s pass; the process is killed either way.
+// runLiveChild runs bin -p in an isolated HOME and runtime dir until sink has
+// a /v1/messages head or 90s pass; the process is killed either way.
 func runLiveChild(t *testing.T, sink *liveHeadSink, bin, home string, env []string, args ...string) {
 	t.Helper()
 	args = append(args, "-p", "hi")
@@ -122,6 +124,7 @@ func runLiveChild(t *testing.T, sink *liveHeadSink, bin, home string, env []stri
 	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
 		"TMPDIR=" + os.TempDir(), "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CCWRAP_NO_UI=1",
+		testutil.HermeticRuntimeEnv(t),
 	}, env...)
 	cmd.Dir = home
 	// Own process group: killing ccwrap alone would orphan its claude child
