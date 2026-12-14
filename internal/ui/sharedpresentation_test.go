@@ -25,6 +25,14 @@ func TestStatusEndedIsNeutral(t *testing.T) {
 	if got := p.Status("active"); got != "\033[32mactive\033[0m" {
 		t.Fatalf("Status(active) = %q, want green", got)
 	}
+	// What discovery finds: an ended session's leftover files are as neutral
+	// as ended; a session that does not answer wants a look, and has not failed.
+	if got := p.Status("leftover"); got != "\033[2mleftover\033[0m" {
+		t.Fatalf("Status(leftover) = %q, want dim", got)
+	}
+	if got := p.Status("unreachable"); got != "\033[33munreachable\033[0m" {
+		t.Fatalf("Status(unreachable) = %q, want yellow", got)
+	}
 }
 
 // TestHumanProfileSwitch pins the shared switch-trace wording — the single

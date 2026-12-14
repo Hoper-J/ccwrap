@@ -9,10 +9,50 @@ import (
 	"time"
 
 	"github.com/Hoper-J/ccwrap/internal/app"
+	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
+	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/testutil"
 	"github.com/Hoper-J/ccwrap/internal/update"
 )
+
+// ccwrap doctor --session says which state the session is in and why. One
+// that ended and left its files behind reads differently from one that may
+// still be running and does not answer.
+func TestDoctorSessionCheckSaysWhyASessionIsNotActive(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "c.sock")
+	identity, err := procidentity.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(id string, pid int) {
+		t.Helper()
+		dir := paths.SessionDir(id)
+		if err := manifest.Write(manifest.Path(dir), model.SessionManifest{
+			SessionID: id, CreatedAt: time.Now(), State: model.StateActive,
+			SupervisorPID: pid, SupervisorIdentity: identity, ControlSocket: filepath.Join(dir, "control.sock"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("aaaa1111", exitedPID(t)) // its supervisor has exited
+	publish("bbbb2222", os.Getpid())  // its supervisor runs, and its control socket is gone
+
+	checks := func(sessionID string) map[string]model.DoctorCheck {
+		d := &doctorChecks{report: model.DoctorReport{Overall: "ok"}, verbose: true}
+		d.sessionChecks(paths, sessionID)
+		return doctorChecksByName(d.report)
+	}
+	if c := checks("aaaa")["session"]; c.Status != "warn" || !containsAll(c.Summary, "has ended", "ccwrap gc") || !strings.Contains(c.Detail, "is not running") {
+		t.Errorf("a session that ended: %#v", c)
+	}
+	if c := checks("bbbb")["session"]; c.Status != "warn" || !strings.Contains(c.Summary, "is not answering") || !strings.Contains(c.Detail, "control socket is missing") {
+		t.Errorf("a session that does not answer: %#v", c)
+	}
+	if c := checks("")["discovery"]; c.Status != "pass" || c.Detail != "0 active · 1 unreachable · 1 leftover" {
+		t.Errorf("the sessions found: %#v", c)
+	}
+}
 
 func TestDoctorReportsOverriddenNetworkEnvWithoutWarn(t *testing.T) {
 	paths := testutil.ShortAppPaths(t, "c.sock")

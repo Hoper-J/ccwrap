@@ -498,7 +498,7 @@ func defaultSessionLooker(ctx context.Context, paths app.Paths, profileName stri
 	}
 	var hits []string
 	for _, ds := range discovered {
-		if !ds.Reachable {
+		if ds.State != discovery.Active {
 			continue
 		}
 		client := control.NewClient(ds.Manifest.ControlSocket)

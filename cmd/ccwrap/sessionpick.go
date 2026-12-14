@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/projects"
 	"github.com/Hoper-J/ccwrap/internal/ui"
@@ -19,16 +20,16 @@ var errNoSession = errors.New("no running ccwrap session")
 
 // sessionCandidate is a running session ccwrap open or ccwrap stop can pick.
 type sessionCandidate struct {
-	ds   model.DiscoveredSession
+	ds   discovery.Session
 	sess *model.Session // live snapshot; nil when the control socket did not answer
 }
 
 // liveCandidates are the running sessions in discovered, each with its
 // snapshot when the session answers.
-func liveCandidates(discovered []model.DiscoveredSession, snapshot func(model.DiscoveredSession) (*model.Session, error)) []sessionCandidate {
+func liveCandidates(discovered []discovery.Session, snapshot func(discovery.Session) (*model.Session, error)) []sessionCandidate {
 	var live []sessionCandidate
 	for _, ds := range discovered {
-		if ds.Stale || !ds.Reachable {
+		if ds.State != discovery.Active {
 			continue
 		}
 		live = append(live, newCandidate(ds, snapshot))
@@ -36,7 +37,7 @@ func liveCandidates(discovered []model.DiscoveredSession, snapshot func(model.Di
 	return live
 }
 
-func newCandidate(ds model.DiscoveredSession, snapshot func(model.DiscoveredSession) (*model.Session, error)) sessionCandidate {
+func newCandidate(ds discovery.Session, snapshot func(discovery.Session) (*model.Session, error)) sessionCandidate {
 	c := sessionCandidate{ds: ds}
 	if sess, err := snapshot(ds); err == nil {
 		c.sess = sess

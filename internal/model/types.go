@@ -699,10 +699,3 @@ func (m SessionManifest) RecordedSupervisorIdentity() string {
 	}
 	return m.SupervisorStartToken
 }
-
-type DiscoveredSession struct {
-	Manifest  SessionManifest `json:"manifest"`
-	Reachable bool            `json:"reachable"`
-	Stale     bool            `json:"stale"`
-	Error     string          `json:"error,omitempty"`
-}

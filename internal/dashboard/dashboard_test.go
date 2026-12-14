@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/ui"
 )
@@ -90,7 +91,7 @@ func mustContainLines(t *testing.T, s string, subs ...string) {
 func TestFrameHeaderHeroAndPollStrip(t *testing.T) {
 	pal := ui.New(false)
 	snap := snapshot{
-		activeCount: 1, staleCount: 0, hasCurrent: true,
+		tally: discovery.Tally{Active: 1}, hasCurrent: true,
 		session: &model.Session{
 			ID: "74c5fcaf812ff6d5", State: model.StateActive, ClaudePID: 7374,
 			RouteClass: model.RouteClassThirdPartyHidden, ExactUpstreamHost: "50.18.84.244:3000",
@@ -102,7 +103,7 @@ func TestFrameHeaderHeroAndPollStrip(t *testing.T) {
 		lines := buildFrameFromSnapshot("/runtime/x", snap, pal, view, 700*time.Millisecond, time.Second, 110)
 		j := strings.Join(lines, "\n")
 		mustContainLines(t, j,
-			"ccwrap · 1 active · 0 stale",
+			"ccwrap · 1 active · 0 unreachable · 0 leftover",
 			"74c5fcaf", "active",
 			"ccwrap holds your gateway credentials", // hero from SessionPosture, every view
 			"poll 700ms",                            // poll vocabulary
@@ -148,10 +149,17 @@ func TestFrameFooterRealKeys(t *testing.T) {
 	if strings.Contains(j1, "switch view with --view") {
 		t.Fatalf("old restart-required footer must be gone")
 	}
-	l2 := buildFrameFromSnapshot("/r", snapshot{hasCurrent: true, session: base, staleCount: 2,
+	l2 := buildFrameFromSnapshot("/r", snapshot{hasCurrent: true, session: base, tally: discovery.Tally{Leftover: 2},
 		errors: []model.ErrorRecord{{Summary: "x"}}}, pal, "overview", time.Second, time.Second, 100)
 	j2 := strings.Join(l2, "\n")
-	mustContainLines(t, j2, "[g] gc stale", "[e] focus errors")
+	mustContainLines(t, j2, "[g] gc leftover", "[e] focus errors")
+	// gc removes what ended sessions left; it has nothing to do for a
+	// session that only does not answer, so the key is not offered.
+	l3 := buildFrameFromSnapshot("/r", snapshot{hasCurrent: true, session: base, tally: discovery.Tally{Active: 1, Unreachable: 2}},
+		pal, "overview", time.Second, time.Second, 100)
+	if j3 := strings.Join(l3, "\n"); strings.Contains(j3, "[g]") {
+		t.Fatalf("gc offered with nothing left over:\n%s", j3)
+	}
 }
 
 func TestErrorRowsSurfaceSuggestedAction(t *testing.T) {
@@ -194,13 +202,13 @@ func TestChooseDiscoveredEmpty(t *testing.T) {
 	if chooseDiscovered(nil, "") != nil {
 		t.Fatal("expected nil for empty sessions")
 	}
-	if chooseDiscovered([]model.DiscoveredSession{}, "anything") != nil {
+	if chooseDiscovered([]discovery.Session{}, "anything") != nil {
 		t.Fatal("expected nil for empty sessions with filter")
 	}
 }
 
 func TestChooseDiscoveredExplicitIDMatch(t *testing.T) {
-	sessions := []model.DiscoveredSession{
+	sessions := []discovery.Session{
 		{Manifest: model.SessionManifest{SessionID: "aaa", CreatedAt: time.Now()}},
 		{Manifest: model.SessionManifest{SessionID: "bbb", CreatedAt: time.Now().Add(-time.Hour)}},
 	}
@@ -211,7 +219,7 @@ func TestChooseDiscoveredExplicitIDMatch(t *testing.T) {
 }
 
 func TestChooseDiscoveredExplicitIDMissingFallsBackToFirst(t *testing.T) {
-	sessions := []model.DiscoveredSession{
+	sessions := []discovery.Session{
 		{Manifest: model.SessionManifest{SessionID: "aaa", CreatedAt: time.Now()}},
 		{Manifest: model.SessionManifest{SessionID: "bbb", CreatedAt: time.Now().Add(-time.Hour)}},
 	}
@@ -222,7 +230,7 @@ func TestChooseDiscoveredExplicitIDMissingFallsBackToFirst(t *testing.T) {
 }
 
 func TestChooseDiscoveredAutoPicksFirst(t *testing.T) {
-	sessions := []model.DiscoveredSession{
+	sessions := []discovery.Session{
 		{Manifest: model.SessionManifest{SessionID: "newest"}},
 		{Manifest: model.SessionManifest{SessionID: "older"}},
 	}
@@ -237,7 +245,7 @@ func TestChooseDiscoveredAutoPicksFirst(t *testing.T) {
 
 func TestBuildFrameFromSnapshotNoSessions(t *testing.T) {
 	pal := ui.New(false)
-	snap := snapshot{activeCount: 0, staleCount: 0, hasCurrent: false}
+	snap := snapshot{hasCurrent: false}
 	lines := buildFrameFromSnapshot("/runtime", snap, pal, "overview", time.Second, time.Second, 120)
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "No live sessions.") {
@@ -251,9 +259,9 @@ func TestBuildFrameFromSnapshotNoSessions(t *testing.T) {
 func TestBuildFrameFromSnapshotControlUnavailable(t *testing.T) {
 	pal := ui.New(false)
 	snap := snapshot{
-		activeCount:        1,
+		tally:              discovery.Tally{Active: 1},
 		hasCurrent:         true,
-		current:            model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "abc123", ExactUpstreamBase: "https://api.example.test", EgressMode: "direct"}},
+		current:            discovery.Session{Manifest: model.SessionManifest{SessionID: "abc123", ExactUpstreamBase: "https://api.example.test", EgressMode: "direct"}},
 		session:            nil,
 		controlUnavailable: true,
 		refreshError:       "socket gone",
@@ -271,9 +279,9 @@ func TestBuildFrameFromSnapshotControlUnavailable(t *testing.T) {
 func TestBuildFrameFromSnapshotSubFetchWarning(t *testing.T) {
 	pal := ui.New(false)
 	snap := snapshot{
-		activeCount:  1,
+		tally:        discovery.Tally{Active: 1},
 		hasCurrent:   true,
-		current:      model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "abc"}},
+		current:      discovery.Session{Manifest: model.SessionManifest{SessionID: "abc"}},
 		session:      &model.Session{ID: "abc", State: model.StateActive},
 		refreshError: "trace fetch failed",
 		requests:     []model.RequestRecord{},
@@ -294,11 +302,11 @@ func TestBuildFrameFromSnapshotSubFetchWarning(t *testing.T) {
 func TestBuildFrameFromSnapshotMultiSessionSelector(t *testing.T) {
 	pal := ui.New(false)
 	snap := snapshot{
-		activeCount: 3,
-		hasCurrent:  true,
-		current:     model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "pri"}},
-		session:     &model.Session{ID: "pri", State: model.StateActive},
-		otherIDs:    []string{"alt-1", "alt-2"},
+		tally:      discovery.Tally{Active: 3},
+		hasCurrent: true,
+		current:    discovery.Session{Manifest: model.SessionManifest{SessionID: "pri"}},
+		session:    &model.Session{ID: "pri", State: model.StateActive},
+		otherIDs:   []string{"alt-1", "alt-2"},
 	}
 	lines := buildFrameFromSnapshot("/runtime", snap, pal, "overview", time.Second, time.Second, 120)
 	joined := strings.Join(lines, "\n")
@@ -377,10 +385,10 @@ func TestSessionHeaderShowsStateAcrossViews(t *testing.T) {
 	pal := ui.New(false)
 	sess := &model.Session{ID: "abc", State: model.StateActive, Health: model.HealthError}
 	snap := snapshot{
-		activeCount: 1,
-		hasCurrent:  true,
-		current:     model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "abc"}},
-		session:     sess,
+		tally:      discovery.Tally{Active: 1},
+		hasCurrent: true,
+		current:    discovery.Session{Manifest: model.SessionManifest{SessionID: "abc"}},
+		session:    sess,
 	}
 	for _, view := range []string{"overview", "requests", "errors", "diagnostics"} {
 		lines := buildFrameFromSnapshot("/runtime", snap, pal, view, time.Second, time.Second, 120)
@@ -505,7 +513,7 @@ func TestTUIDoctrineAlignment(t *testing.T) {
 		CaptureBodies: true, CaptureBodiesUnmasked: true,
 	}
 	snap := snapshot{
-		activeCount: 1, hasCurrent: true, session: sess,
+		tally: discovery.Tally{Active: 1}, hasCurrent: true, session: sess,
 		requests: []model.RequestRecord{{
 			Timestamp: time.Now(), Method: "POST", Path: "/v1/messages", StatusCode: 429,
 			RequestHeaders: map[string][]string{ui.ClaudeSessionHeader: {"9b2f4e6a-8c1d-4f3b-a7e9-5d2c8b1f4a6e"}},

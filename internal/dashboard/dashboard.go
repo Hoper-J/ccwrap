@@ -27,10 +27,9 @@ type Options struct {
 const dashboardDisplayInterval = time.Second
 
 type snapshot struct {
-	activeCount        int
-	staleCount         int
+	tally              discovery.Tally
 	hasCurrent         bool
-	current            model.DiscoveredSession
+	current            discovery.Session
 	session            *model.Session
 	requests           []model.RequestRecord
 	errors             []model.ErrorRecord
@@ -135,7 +134,7 @@ func Run(ctx context.Context, paths app.Paths, opts Options) error {
 				default:
 				}
 			case 'g':
-				if snap.staleCount > 0 {
+				if snap.tally.Leftover > 0 {
 					go func() { _, _ = discovery.Cleanup(paths) }()
 					select {
 					case reqCh <- struct{}{}:
@@ -310,17 +309,14 @@ func collectSnapshot(paths app.Paths, sessionFilter string) (snapshot, error) {
 	if err != nil {
 		return snapshot{}, err
 	}
-	active := make([]model.DiscoveredSession, 0, len(discovered))
-	stale := 0
+	active := make([]discovery.Session, 0, len(discovered))
 	for _, ds := range discovered {
-		if ds.Stale || !ds.Reachable {
-			stale++
-			continue
+		if ds.State == discovery.Active {
+			active = append(active, ds)
 		}
-		active = append(active, ds)
 	}
 	current := chooseDiscovered(active, sessionFilter)
-	snap := snapshot{activeCount: len(active), staleCount: stale}
+	snap := snapshot{tally: discovery.Count(discovered)}
 	if current != nil {
 		for _, ds := range active {
 			if ds.Manifest.SessionID == current.Manifest.SessionID {
@@ -403,7 +399,7 @@ func buildFrameFromSnapshot(runtimeDir string, snap snapshot, pal ui.Palette, vi
 	}
 	_ = runtimeDir // runtime path no longer in the always-on header
 	lines := []string{
-		pal.Bold(fmt.Sprintf("ccwrap · %d active · %d stale", snap.activeCount, snap.staleCount)) + "  " + renderTabs(pal, view),
+		pal.Bold("ccwrap · "+snap.tally.String()) + "  " + renderTabs(pal, view),
 	}
 	if len(snap.otherIDs) > 0 {
 		// Copy-only, non-interactive; switch focus via
@@ -414,8 +410,8 @@ func buildFrameFromSnapshot(runtimeDir string, snap snapshot, pal ui.Palette, vi
 	if len(snap.errors) > 0 {
 		footer += " · [e] focus errors"
 	}
-	if snap.staleCount > 0 {
-		footer += " · [g] gc stale"
+	if snap.tally.Leftover > 0 {
+		footer += " · [g] gc leftover"
 	}
 	if !snap.hasCurrent {
 		lines = append(lines,
@@ -482,7 +478,7 @@ func formatOtherIDs(ids []string, max int) string {
 	return strings.Join(short[:max], " ") + fmt.Sprintf(" +%d more", len(short)-max)
 }
 
-func chooseDiscovered(sessions []model.DiscoveredSession, id string) *model.DiscoveredSession {
+func chooseDiscovered(sessions []discovery.Session, id string) *discovery.Session {
 	if id != "" {
 		for i := range sessions {
 			if sessions[i].Manifest.SessionID == id {
@@ -498,7 +494,7 @@ func chooseDiscovered(sessions []model.DiscoveredSession, id string) *model.Disc
 
 func controlUnavailableMessage(refreshErr string) string {
 	if strings.TrimSpace(refreshErr) == "" {
-		return "control socket reachable state is stale or unavailable"
+		return "the session did not answer"
 	}
 	return "control refresh failed; showing last known control-state context: " + refreshErr
 }

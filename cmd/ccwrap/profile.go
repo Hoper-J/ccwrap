@@ -13,7 +13,6 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/app"
 	"github.com/Hoper-J/ccwrap/internal/control"
 	"github.com/Hoper-J/ccwrap/internal/discovery"
-	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/profiles"
 )
 
@@ -344,14 +343,14 @@ func decodeViewIdentity(raw []byte) string {
 // resolveSessionForProfileCmd finds the session to target for status/switch.
 // When sessionID is explicit, look it up; when empty AND exactly one
 // reachable session exists, use that; otherwise return a helpful error.
-func resolveSessionForProfileCmd(paths app.Paths, sessionID string) (*model.DiscoveredSession, error) {
+func resolveSessionForProfileCmd(paths app.Paths, sessionID string) (*discovery.Session, error) {
 	if strings.TrimSpace(sessionID) != "" {
 		ds, err := discovery.Find(paths, sessionID)
 		if err != nil {
 			return nil, err
 		}
-		if ds == nil || !ds.Reachable {
-			return nil, fmt.Errorf("session %s not reachable", sessionID)
+		if ds.State != discovery.Active {
+			return nil, ds.Err()
 		}
 		return ds, nil
 	}
@@ -359,9 +358,9 @@ func resolveSessionForProfileCmd(paths app.Paths, sessionID string) (*model.Disc
 	if err != nil {
 		return nil, err
 	}
-	var reachable []model.DiscoveredSession
+	var reachable []discovery.Session
 	for _, ds := range discovered {
-		if ds.Reachable {
+		if ds.State == discovery.Active {
 			reachable = append(reachable, ds)
 		}
 	}
@@ -384,14 +383,14 @@ func resolveSessionForProfileCmd(paths app.Paths, sessionID string) (*model.Disc
 // singleReachableSession returns the lone reachable session for `ls`
 // active-marker resolution. Best-effort: any failure returns (nil, false)
 // so `ls` still renders the file's persisted default.
-func singleReachableSession(paths app.Paths) (*model.DiscoveredSession, bool) {
+func singleReachableSession(paths app.Paths) (*discovery.Session, bool) {
 	discovered, err := discovery.Scan(paths)
 	if err != nil {
 		return nil, false
 	}
-	var found *model.DiscoveredSession
+	var found *discovery.Session
 	for i := range discovered {
-		if !discovered[i].Reachable {
+		if discovered[i].State != discovery.Active {
 			continue
 		}
 		if found != nil {
@@ -410,13 +409,13 @@ func singleReachableSession(paths app.Paths) (*model.DiscoveredSession, bool) {
 // must never fail because the active marker couldn't be resolved.
 func lookupActiveProfileName(paths app.Paths, sessionID string) (string, bool) {
 	ds, err := discovery.Find(paths, sessionID)
-	if err != nil || ds == nil || !ds.Reachable {
+	if err != nil || ds.State != discovery.Active {
 		return "", false
 	}
 	return lookupActiveProfileNameVia(ds)
 }
 
-func lookupActiveProfileNameVia(ds *model.DiscoveredSession) (string, bool) {
+func lookupActiveProfileNameVia(ds *discovery.Session) (string, bool) {
 	if ds == nil {
 		return "", false
 	}

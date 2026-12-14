@@ -41,11 +41,11 @@ func (p Palette) Status(state string) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "ok", "active", "attached":
 		return p.Green(state)
-	case "degraded", "warn", "warning", "launching":
+	case "degraded", "warn", "warning", "launching", "unreachable":
 		return p.Yellow(state)
 	case "fail", "error":
 		return p.Red(state)
-	case "ended":
+	case "ended", "leftover":
 		// Lifecycle terminal state, not a failure — neutral, matching the
 		// web hero's muted ended variant (danger-red here would inflate
 		// every normally-closed session into an alarm).

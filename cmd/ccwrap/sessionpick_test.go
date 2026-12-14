@@ -7,12 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
 )
 
 func cand(id, dir, addr, profile string, age time.Duration) sessionCandidate {
 	return sessionCandidate{
-		ds:   model.DiscoveredSession{Reachable: true, Manifest: model.SessionManifest{SessionID: id, ProjectDir: dir, ProxyListenAddr: addr, CreatedAt: time.Now().Add(-age)}},
+		ds:   discovery.Session{State: discovery.Active, Manifest: model.SessionManifest{SessionID: id, ProjectDir: dir, ProxyListenAddr: addr, CreatedAt: time.Now().Add(-age)}},
 		sess: &model.Session{ID: id, ProjectDir: dir, ActiveProfileName: profile},
 	}
 }

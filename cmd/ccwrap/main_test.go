@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Hoper-J/ccwrap/internal/app"
 	"github.com/Hoper-J/ccwrap/internal/control"
+	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/manifest"
 	"github.com/Hoper-J/ccwrap/internal/model"
 	"github.com/Hoper-J/ccwrap/internal/modelalias"
@@ -26,13 +28,34 @@ import (
 )
 
 func TestVerifyStopTargetRejectsUnreachableSession(t *testing.T) {
-	err := verifyStopTarget(model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "sess-unreachable"}})
+	err := verifyStopTarget(discovery.Session{
+		Manifest: model.SessionManifest{SessionID: "sess-unreachable"},
+		State:    discovery.ControlUnavailable, Reason: "control socket did not answer",
+	})
 	if err == nil {
 		t.Fatal("expected unreachable session verification to fail")
 	}
-	if !strings.Contains(err.Error(), "not reachable") {
+	if !strings.Contains(err.Error(), "session sess-unreachable is not answering: control socket did not answer") {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+// exitedPID is the pid of a process that has ended: the test binary, asked
+// to run no tests, exits at once. It is not reaped until the test is over, so
+// that no other process can take the pid meanwhile.
+func exitedPID(t *testing.T) int {
+	t.Helper()
+	exited := exec.Command(os.Args[0], "-test.run=^$")
+	if err := exited.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exited.Wait() })
+	for deadline := time.Now().Add(30 * time.Second); procidentity.Check(exited.Process.Pid, "") != procidentity.Gone; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the helper process did not exit")
+		}
+	}
+	return exited.Process.Pid
 }
 
 func TestVerifyStopTargetAcceptsLiveSession(t *testing.T) {
@@ -58,7 +81,7 @@ func TestVerifyStopTargetAcceptsLiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := model.DiscoveredSession{
+	ds := discovery.Session{
 		Manifest: model.SessionManifest{
 			SessionID:          sess.ID,
 			ControlSocket:      paths.SocketPath,
@@ -66,7 +89,7 @@ func TestVerifyStopTargetAcceptsLiveSession(t *testing.T) {
 			SupervisorIdentity: identity,
 			ProxyListenAddr:    sess.ProxyListenAddr,
 		},
-		Reachable: true,
+		State: discovery.Active,
 	}
 	if err := verifyStopTarget(ds); err != nil {
 		t.Fatalf("expected live session verification to pass: %v", err)
@@ -95,14 +118,17 @@ func TestVerifyStopTargetRejectsSupervisorPIDMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := model.DiscoveredSession{
+	// The manifest names a running process that is not the supervisor
+	// answering on the socket. (A pid nobody holds is an ended supervisor,
+	// refused before the supervisor is asked anything.)
+	ds := discovery.Session{
 		Manifest: model.SessionManifest{
 			SessionID:       sess.ID,
 			ControlSocket:   paths.SocketPath,
-			SupervisorPID:   sess.SupervisorPID + 1,
+			SupervisorPID:   os.Getppid(),
 			ProxyListenAddr: sess.ProxyListenAddr,
 		},
-		Reachable: true,
+		State: discovery.Active,
 	}
 	err = verifyStopTarget(ds)
 	if err == nil {
@@ -116,9 +142,9 @@ func TestVerifyStopTargetRejectsSupervisorPIDMismatch(t *testing.T) {
 	}
 }
 
-// stopTargetWith is a reachable session whose supervisor is this test
-// process, with what a manifest recorded for it.
-func stopTargetWith(t *testing.T, name string, record func(*model.SessionManifest)) (model.DiscoveredSession, func()) {
+// stopTargetWith is a session a scan found active, whose supervisor is this
+// test process, with what a manifest recorded for it.
+func stopTargetWith(t *testing.T, name string, record func(*model.SessionManifest)) (discovery.Session, func()) {
 	t.Helper()
 	paths := testutil.ShortAppPaths(t, "c.sock")
 	srv, err := supervisor.New(paths, 0, nil)
@@ -138,14 +164,14 @@ func stopTargetWith(t *testing.T, name string, record func(*model.SessionManifes
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := model.DiscoveredSession{
+	ds := discovery.Session{
 		Manifest: model.SessionManifest{
 			SessionID:       sess.ID,
 			ControlSocket:   paths.SocketPath,
 			SupervisorPID:   sess.SupervisorPID,
 			ProxyListenAddr: sess.ProxyListenAddr,
 		},
-		Reachable: true,
+		State: discovery.Active,
 	}
 	record(&ds.Manifest)
 	return ds, func() {
@@ -155,20 +181,37 @@ func stopTargetWith(t *testing.T, name string, record func(*model.SessionManifes
 	}
 }
 
-// A supervisor pid that carries another process's identity was reused: the
-// session to stop is not the one the manifest describes.
+// A supervisor pid that carries another process's identity was reused, and
+// nothing answers for the session any more: it has ended. The stop looks
+// again for itself; the scan that called the session active is a moment old.
 func TestVerifyStopTargetRejectsAReusedSupervisorPID(t *testing.T) {
 	another, err := procidentity.Of(os.Getppid())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ds, shutdown := stopTargetWith(t, "verify-stop-reused-pid", func(m *model.SessionManifest) { m.SupervisorIdentity = another })
+	shutdown()
 	err = verifyStopTarget(ds)
 	if err == nil {
 		t.Fatal("expected a reused supervisor pid to fail")
 	}
-	if !strings.Contains(err.Error(), "identity no longer matches") {
+	if !strings.Contains(err.Error(), "has ended") || !strings.Contains(err.Error(), "now belongs to another process") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// A supervisor that answers for its session is the one to tell to stop,
+// whatever this process's table says about the pid in the manifest: the stop
+// goes through the socket, and a ccwrap in a container or of another version
+// may not see or read the supervisor's process the way the session did.
+func TestVerifyStopTargetAcceptsASupervisorThatAnswersUnderAnotherIdentity(t *testing.T) {
+	another, err := procidentity.Of(os.Getppid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, shutdown := stopTargetWith(t, "verify-stop-other-table", func(m *model.SessionManifest) { m.SupervisorIdentity = another })
+	if err := verifyStopTarget(ds); err != nil {
+		t.Fatalf("a session whose supervisor answers for it should verify: %v", err)
 	}
 	shutdown()
 }
@@ -843,13 +886,13 @@ func TestPrintStatusStructure(t *testing.T) {
 	}
 	out := captureStdout(t, func() {
 		printStatus(
-			[]model.DiscoveredSession{{Reachable: true}},
+			[]discovery.Session{{State: discovery.Active, Manifest: model.SessionManifest{SessionID: sess.ID}}},
 			[]*model.Session{sess},
 		)
 	})
 	mustContainAll(t, out,
-		"ccwrap status", "1 active", "0 stale",
-		"74c5fcaf", "active",
+		"ccwrap status — 1 active · 0 unreachable · 0 leftover",
+		"74c5fcaf  active",
 		"ccwrap holds your gateway credentials", // posture
 		"proxy", "route", "Gateway", "auth", "ccwrap-owned · fail-closed",
 		"models", "1 alias", // count-only for status
@@ -859,9 +902,69 @@ func TestPrintStatusStructure(t *testing.T) {
 	mustNotContain(t, out, "ccwrap_override_fail_closed")
 }
 
+// A session that does not answer is shown with the word for its state and
+// the reason, not with the lifecycle state its manifest last recorded.
+func TestPrintStatusSaysWhyASessionIsNotActive(t *testing.T) {
+	discovered := []discovery.Session{
+		{State: discovery.ControlUnavailable, Reason: "control socket did not answer",
+			Manifest: model.SessionManifest{
+				SessionID: "aaaa1111aaaa1111", State: model.StateActive, ProjectDir: "/work/app", ProxyListenAddr: "127.0.0.1:50001",
+				RouteClass: model.RouteClassThirdPartyHidden, ExactUpstreamBase: "http://50.18.84.244:3000", AuthMode: model.AuthModeOverrideBearer,
+			}},
+		{State: discovery.Reclaimable, Reason: "supervisor pid 4242 is not running",
+			Manifest: model.SessionManifest{SessionID: "bbbb2222bbbb2222", State: model.StateActive, ProjectDir: "/work/lib"}},
+		// A manifest that could not be read says nothing but the directory's name.
+		{State: discovery.RuntimeMetadataMissing, Reason: "manifest unreadable: unexpected end of JSON input",
+			Manifest: model.SessionManifest{SessionID: "cccc3333cccc3333"}},
+	}
+	var sessions []*model.Session
+	for _, ds := range discovered {
+		snap, err := fetchSnapshot(ds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, snap)
+	}
+	out := captureStdout(t, func() { printStatus(discovered, sessions) })
+	mustContainAll(t, out,
+		"ccwrap status — 0 active · 2 unreachable · 1 leftover",
+		"aaaa1111  unreachable", "control socket did not answer", "/work/app", "http://127.0.0.1:50001",
+		"bbbb2222  leftover", "supervisor pid 4242 is not running", "/work/lib",
+		"cccc3333  unreachable", "manifest unreadable",
+	)
+	mustNotContain(t, out, "aaaa1111  active")
+	mustNotContain(t, out, "bbbb2222  active")
+	// Nobody could be asked what these sessions are doing: no route, auth,
+	// model or traffic line stands in for an answer, and a field the manifest
+	// does not hold is not printed empty.
+	for _, invented := range []string{"Routing", "Gateway", "route ", "auth ", "models ", "traffic "} {
+		mustNotContain(t, out, invented)
+	}
+	if n := strings.Count(out, "proxy"); n != 1 {
+		t.Fatalf("%d proxy lines for one session that has a proxy address:\n%s", n, out)
+	}
+	if n := strings.Count(out, "project"); n != 2 {
+		t.Fatalf("%d project lines for two sessions that have a project:\n%s", n, out)
+	}
+}
+
+// With nothing an ended session left behind, ccwrap gc says so.
+func TestGCWithNothingToRemove(t *testing.T) {
+	tmp := t.TempDir()
+	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
+	out := captureStdout(t, func() {
+		if err := gcCommand(paths, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if strings.TrimSpace(out) != "nothing to clean up" {
+		t.Fatalf("ccwrap gc printed %q", out)
+	}
+}
+
 func TestStopGCMessagesUseShortID(t *testing.T) {
 	stopped := sessionCandidate{
-		ds:   model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: "74c5fcaf812ff6d5", ProjectDir: "/work/app"}},
+		ds:   discovery.Session{Manifest: model.SessionManifest{SessionID: "74c5fcaf812ff6d5", ProjectDir: "/work/app"}},
 		sess: &model.Session{ID: "74c5fcaf812ff6d5", ProjectDir: "/work/app", ActiveProfileName: "deepseek"},
 	}
 	if got := stopMessage(stopped); !strings.Contains(got, "74c5fcaf") || strings.Contains(got, "74c5fcaf812ff6d5") {
@@ -884,8 +987,8 @@ func TestStopGCMessagesUseShortID(t *testing.T) {
 // runClaude) reaps the runtime dir — including the per-session bodies/
 // subdir — of a session whose supervisor is no longer live, while a
 // live session's bodies/ is left intact. It exercises the real startup
-// entry helper and the real liveness signal (no identity recorded + a live
-// SupervisorPID ⇒ not stale; invalid pid ⇒ dead).
+// entry helper and the real liveness signal (a supervisor pid nobody holds
+// ⇒ ended; no identity recorded + a live SupervisorPID ⇒ left alone).
 func TestSweepOrphanSessionsRemovesDeadBodiesDir(t *testing.T) {
 	tmp := t.TempDir()
 	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
@@ -904,7 +1007,7 @@ func TestSweepOrphanSessionsRemovesDeadBodiesDir(t *testing.T) {
 		CreatedAt:     time.Now(),
 		UpdatedAt:     time.Now(),
 		State:         model.StateActive,
-		SupervisorPID: 0, // invalid pid ⇒ session no longer live
+		SupervisorPID: exitedPID(t), // its supervisor has ended
 		ControlSocket: filepath.Join(deadDir, "control.sock"),
 	}); err != nil {
 		t.Fatalf("write dead manifest: %v", err)

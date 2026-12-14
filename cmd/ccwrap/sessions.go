@@ -17,7 +17,6 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/dashboard"
 	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/model"
-	"github.com/Hoper-J/ccwrap/internal/procidentity"
 	"github.com/Hoper-J/ccwrap/internal/ui"
 )
 
@@ -43,8 +42,8 @@ func statusCommand(paths app.Paths, args []string) error {
 		}
 		if *jsonOut {
 			return printJSON(struct {
-				Discovery model.DiscoveredSession `json:"discovery"`
-				Session   *model.Session          `json:"session,omitempty"`
+				Discovery discovery.Session `json:"discovery"`
+				Session   *model.Session    `json:"session,omitempty"`
 			}{*ds, snap})
 		}
 		printStatus(discovered, []*model.Session{snap})
@@ -62,8 +61,8 @@ func statusCommand(paths app.Paths, args []string) error {
 	}
 	if *jsonOut {
 		return printJSON(struct {
-			Sessions  []*model.Session          `json:"sessions"`
-			Discovery []model.DiscoveredSession `json:"discovery"`
+			Sessions  []*model.Session    `json:"sessions"`
+			Discovery []discovery.Session `json:"discovery"`
 		}{sessions, discovered})
 	}
 	printStatus(discovered, sessions)
@@ -109,7 +108,7 @@ func stopCommand(paths app.Paths, args []string) error {
 	targets, skipped, err := stopTargets(discovered, *all, *sessionID, fs.Args(), fetchSnapshot, os.Getenv, cwd)
 	if len(skipped) > 0 {
 		sort.Strings(skipped)
-		fmt.Fprintf(os.Stderr, "ccwrap: skipped unreachable/stale sessions: %s\n", strings.Join(skipped, ", "))
+		fmt.Fprintf(os.Stderr, "ccwrap: skipped unreachable sessions: %s\n", strings.Join(skipped, ", "))
 	}
 	if err != nil {
 		return err
@@ -132,10 +131,11 @@ func stopCommand(paths app.Paths, args []string) error {
 	return nil
 }
 
-// stopTargets picks the sessions ccwrap stop acts on: every reachable one
-// with --all (skipped names the others), the one --session names, else the
-// one an argument or pickSession's defaults name, as for ccwrap open.
-func stopTargets(discovered []model.DiscoveredSession, all bool, sessionID string, args []string, snapshot func(model.DiscoveredSession) (*model.Session, error), getenv func(string) string, cwd string) (targets []sessionCandidate, skipped []string, err error) {
+// stopTargets picks the sessions ccwrap stop acts on: every active one with
+// --all (skipped names the ones that may be running and do not answer), the
+// one --session names, else the one an argument or pickSession's defaults
+// name, as for ccwrap open.
+func stopTargets(discovered []discovery.Session, all bool, sessionID string, args []string, snapshot func(discovery.Session) (*model.Session, error), getenv func(string) string, cwd string) (targets []sessionCandidate, skipped []string, err error) {
 	switch {
 	case len(args) > 1:
 		return nil, nil, fmt.Errorf("ccwrap stop takes one session, got: %s", strings.Join(args, " "))
@@ -145,13 +145,14 @@ func stopTargets(discovered []model.DiscoveredSession, all bool, sessionID strin
 		return nil, nil, errors.New("name the session once: as an argument or with --session")
 	case all:
 		for _, ds := range discovered {
-			if !ds.Reachable {
-				if ds.Manifest.SessionID != "" {
-					skipped = append(skipped, ds.Manifest.SessionID)
-				}
-				continue
+			switch ds.State {
+			case discovery.Active:
+				targets = append(targets, newCandidate(ds, snapshot))
+			case discovery.Reclaimable:
+				// It has ended: nothing is left to stop.
+			default:
+				skipped = append(skipped, ds.Manifest.SessionID)
 			}
-			targets = append(targets, newCandidate(ds, snapshot))
 		}
 		if len(targets) == 0 {
 			return nil, skipped, errNoSession
@@ -162,8 +163,8 @@ func stopTargets(discovered []model.DiscoveredSession, all bool, sessionID strin
 		if err != nil {
 			return nil, nil, err
 		}
-		if !ds.Reachable {
-			return nil, nil, fmt.Errorf("session %s is not reachable; refuse pid-only stop and run ccwrap gc after the process exits", ds.Manifest.SessionID)
+		if ds.State != discovery.Active {
+			return nil, nil, stopRefusal(*ds)
 		}
 		return []sessionCandidate{newCandidate(*ds, snapshot)}, nil, nil
 	}
@@ -192,7 +193,7 @@ func gcCommand(paths app.Paths, args []string) error {
 		return printJSON(map[string]any{"removed": removed})
 	}
 	if len(removed) == 0 {
-		fmt.Println("no stale sessions removed")
+		fmt.Println("nothing to clean up")
 		return nil
 	}
 	fmt.Print(gcRemovedLine(removed))
@@ -201,11 +202,11 @@ func gcCommand(paths app.Paths, args []string) error {
 
 // sweepOrphanSessions is the crash-safe startup sweep: on every
 // `ccwrap` launch, reap the runtime dirs (manifest, socket, log, and the
-// per-session bodies/ subdir) of sessions whose supervisor is no longer
-// live. It reuses the exact same liveness signal and removal as
-// `ccwrap gc` (discovery.Cleanup → staleState + os.RemoveAll of the whole
-// sessions/<id> dir). Best-effort: a cleanup failure (e.g. a racing
-// peer, permission) must never fail or slow a fresh launch.
+// per-session bodies/ subdir) of sessions whose supervisor has ended. It
+// is the same removal as `ccwrap gc` (discovery.Cleanup: the reclaimable
+// sessions, os.RemoveAll of the whole sessions/<id> dir). Best-effort: a
+// cleanup failure (e.g. a racing peer, permission) must never fail or slow
+// a fresh launch.
 func sweepOrphanSessions(paths app.Paths) {
 	_, _ = discovery.Cleanup(paths)
 }
@@ -224,30 +225,24 @@ func gcRemovedLine(ids []string) string {
 	return b.String()
 }
 
-func verifyStopTarget(ds model.DiscoveredSession) error {
-	if !ds.Reachable {
-		return fmt.Errorf("session %s is not reachable; refusing stop request", ds.Manifest.SessionID)
+// stopRefusal is why ccwrap stop leaves alone a session that is not active.
+func stopRefusal(ds discovery.Session) error {
+	if ds.State == discovery.Reclaimable {
+		return fmt.Errorf("%w; `ccwrap gc` removes what it left behind", ds.Err())
 	}
-	// An identity this process cannot tell either way does not stop here:
-	// the supervisor itself answers for the session below.
-	if recorded := strings.TrimSpace(ds.Manifest.RecordedSupervisorIdentity()); recorded != "" {
-		if v := procidentity.Check(ds.Manifest.SupervisorPID, recorded); v == procidentity.Gone || v == procidentity.Different {
-			return fmt.Errorf("session %s supervisor identity no longer matches its manifest", ds.Manifest.SessionID)
-		}
+	return fmt.Errorf("%w; it was not stopped", ds.Err())
+}
+
+func verifyStopTarget(ds discovery.Session) error {
+	// The scan that found the session is a moment old: look again at its
+	// supervisor and its control socket before telling anything to stop.
+	ds = discovery.Recheck(ds)
+	if ds.State != discovery.Active {
+		return stopRefusal(ds)
 	}
 	client := control.NewClient(ds.Manifest.ControlSocket)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	status, err := client.Status(ctx)
-	if err != nil {
-		return fmt.Errorf("session %s control plane verification failed: %w", ds.Manifest.SessionID, err)
-	}
-	if status.SocketPath != "" && status.SocketPath != ds.Manifest.ControlSocket {
-		return fmt.Errorf("session %s control socket mismatch", ds.Manifest.SessionID)
-	}
-	if status.SessionID != "" && status.SessionID != ds.Manifest.SessionID {
-		return fmt.Errorf("session %s control session mismatch: got %s", ds.Manifest.SessionID, status.SessionID)
-	}
 	sess, err := client.GetSession(ctx, ds.Manifest.SessionID)
 	if err != nil {
 		return fmt.Errorf("session %s identity verification failed: %w", ds.Manifest.SessionID, err)
@@ -261,7 +256,7 @@ func verifyStopTarget(ds model.DiscoveredSession) error {
 	return nil
 }
 
-func requestStop(ds model.DiscoveredSession) error {
+func requestStop(ds discovery.Session) error {
 	if err := verifyStopTarget(ds); err != nil {
 		return err
 	}
@@ -281,7 +276,7 @@ func waitForSessionStop(paths app.Paths, sessionID string, timeout time.Duration
 		if err != nil {
 			return true
 		}
-		if ds == nil || ds.Stale || !ds.Reachable {
+		if ds == nil || ds.State != discovery.Active {
 			return true
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -289,8 +284,8 @@ func waitForSessionStop(paths app.Paths, sessionID string, timeout time.Duration
 	return false
 }
 
-func fetchSnapshot(ds model.DiscoveredSession) (*model.Session, error) {
-	if !ds.Reachable {
+func fetchSnapshot(ds discovery.Session) (*model.Session, error) {
+	if ds.State != discovery.Active {
 		return &model.Session{
 			ID:                                 ds.Manifest.SessionID,
 			Name:                               ds.Manifest.Name,
@@ -335,23 +330,23 @@ func fetchSnapshot(ds model.DiscoveredSession) (*model.Session, error) {
 	return nil, err
 }
 
-func printStatus(discovered []model.DiscoveredSession, sessions []*model.Session) {
+func printStatus(discovered []discovery.Session, sessions []*model.Session) {
 	pal := ui.New(ui.IsTerminal(os.Stdout))
-	active, stale := 0, 0
-	for _, ds := range discovered {
-		if ds.Stale || !ds.Reachable {
-			stale++
-		} else {
-			active++
-		}
-	}
-	fmt.Printf("%s — %d active · %d stale\n\n", pal.Bold("ccwrap status"), active, stale)
+	fmt.Printf("%s — %s\n\n", pal.Bold("ccwrap status"), discovery.Count(discovered))
 	if len(sessions) == 0 {
 		fmt.Println("No sessions")
 		return
 	}
+	found := map[string]discovery.Session{}
+	for _, ds := range discovered {
+		found[ds.Manifest.SessionID] = ds
+	}
 	for _, sess := range sessions {
 		if sess == nil {
+			continue
+		}
+		if ds, ok := found[sess.ID]; ok && ds.State != discovery.Active {
+			printNotActive(pal, ds)
 			continue
 		}
 		head := pal.Cyan(ui.ShortID(sess.ID)) + "  " + pal.Status(string(sess.State))
@@ -377,6 +372,26 @@ func printStatus(discovered []model.DiscoveredSession, sessions []*model.Session
 		fmt.Println("  " + pal.Dim("traffic") + "   " + fmt.Sprintf("%d req · %d failed", sess.RecentRequestCount, sess.RecentFailedCount))
 		fmt.Println()
 	}
+}
+
+// printNotActive prints a session nobody could ask: what discovery found, and
+// where its manifest says it is. Its lifecycle state, route, auth and traffic
+// are the supervisor's to say, and no line stands in for that answer.
+func printNotActive(pal ui.Palette, ds discovery.Session) {
+	fmt.Println(pal.Cyan(ui.ShortID(ds.Manifest.SessionID)) + "  " + pal.Status(ds.State.Label()))
+	if ds.Reason != "" {
+		fmt.Println("  " + pal.Dim(ds.Reason))
+	}
+	if ds.Manifest.ProjectDir != "" || ds.Manifest.ProxyListenAddr != "" {
+		fmt.Println()
+	}
+	if ds.Manifest.ProjectDir != "" {
+		fmt.Println("  " + pal.Dim("project") + "   " + ui.DisplayDir(ds.Manifest.ProjectDir))
+	}
+	if ds.Manifest.ProxyListenAddr != "" {
+		fmt.Println("  " + pal.Dim("proxy") + "     " + proxyURL(ds.Manifest.ProxyListenAddr))
+	}
+	fmt.Println()
 }
 
 // statusModelsLine renders the models field from a *model.Session.

@@ -450,24 +450,19 @@ func (d *doctorChecks) sessionChecks(paths app.Paths, sessionID string) {
 	if err != nil {
 		d.add("discovery", "fail", "unable to scan session manifests", err.Error())
 	} else {
-		stale := 0
-		for _, ds := range discovered {
-			if ds.Stale || !ds.Reachable {
-				stale++
-			}
-		}
-		d.add("discovery", "pass", fmt.Sprintf("found %d session manifests", len(discovered)), maybeDetail(d.verbose, fmt.Sprintf("reachable=%d stale=%d", len(discovered)-stale, stale)))
+		d.add("discovery", "pass", fmt.Sprintf("found %d session manifests", len(discovered)), maybeDetail(d.verbose, discovery.Count(discovered).String()))
 	}
 	if sessionID != "" {
 		ds, err := discovery.Find(paths, sessionID)
-		if err != nil {
+		switch {
+		case err != nil:
 			d.add("session", "fail", "session manifest not found", err.Error())
-		} else if ds.Stale {
-			d.add("session", "warn", "session manifest is stale", ds.Error)
-		} else if ds.Reachable {
+		case ds.State == discovery.Active:
 			d.add("session", "pass", "session control socket is reachable", maybeDetail(d.verbose, ds.Manifest.ControlSocket))
-		} else {
-			d.add("session", "warn", "session manifest exists but control socket is not reachable", ds.Error)
+		case ds.State == discovery.Reclaimable:
+			d.addWithFields("session", "warn", "session has ended; `ccwrap gc` removes what it left behind", ds.Reason, map[string]any{"state": ds.State})
+		default:
+			d.addWithFields("session", "warn", "session is not answering", ds.Reason, map[string]any{"state": ds.State})
 		}
 	}
 }

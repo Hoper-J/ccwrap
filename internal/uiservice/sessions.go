@@ -55,7 +55,7 @@ func (s *Server) liveSessions() []liveSession {
 	found, _ := discovery.Scan(s.opts.Paths)
 	var out []liveSession
 	for _, ds := range found {
-		if ds.Reachable && !ds.Stale {
+		if ds.State == discovery.Active {
 			out = append(out, liveSession{manifest: ds.Manifest})
 		}
 	}

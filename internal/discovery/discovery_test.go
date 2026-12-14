@@ -1,10 +1,14 @@
 package discovery
 
 import (
+	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,27 +19,111 @@ import (
 	"github.com/Hoper-J/ccwrap/internal/testutil"
 )
 
-// writeSupervisor publishes a manifest whose supervisor is pid with what was
-// recorded for it, and returns the session's runtime dir.
-func writeSupervisor(t *testing.T, paths app.Paths, id string, pid int, record func(*model.SessionManifest)) string {
+// legacyToken is a start token of a ccwrap up to 0.2.1 whose text this
+// process does not reproduce: it followed the recorder's locale and timezone.
+const legacyToken = "ps:Thu Jan 1 00:00:00 1970"
+
+// What a test puts at the control socket a manifest names.
+const (
+	answers        = "answers as this session"
+	answersAsOther = "answers as another session"
+	answersForPath = "answers for another socket path"
+	silent         = "is there, and nobody answers"
+	mute           = "takes the question, and never answers it"
+	missing        = "is not there"
+	unnamed        = "is not named in the manifest"
+)
+
+// exitedPID is the pid of a process that has ended: the test binary, asked
+// to run no tests, exits at once. It is not reaped until the test is over, so
+// that no other process can take the pid meanwhile.
+func exitedPID(t *testing.T) int {
 	t.Helper()
-	dir := paths.SessionDir(id)
+	exited := exec.Command(os.Args[0], "-test.run=^$")
+	if err := exited.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exited.Wait() })
+	for deadline := time.Now().Add(30 * time.Second); procidentity.Check(exited.Process.Pid, "") != procidentity.Gone; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the helper process did not exit")
+		}
+	}
+	return exited.Process.Pid
+}
+
+func identityOf(t *testing.T, pid int) string {
+	t.Helper()
+	identity, err := procidentity.Of(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
+// publish writes the manifest of session id under paths, with supervisor pid
+// and whatever record adds, and puts socket at its control socket. It returns
+// the session's runtime dir and how many times the socket was asked.
+func publish(t *testing.T, paths app.Paths, id string, pid int, socket string, record func(*model.SessionManifest)) (dir string, asked *atomic.Int32) {
+	t.Helper()
+	sp := paths.SessionPaths(id)
+	if err := os.MkdirAll(sp.RuntimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	m := model.SessionManifest{
 		SessionID:     id,
 		CreatedAt:     time.Now(),
 		UpdatedAt:     time.Now(),
 		State:         model.StateActive,
 		SupervisorPID: pid,
-		ControlSocket: filepath.Join(dir, "control.sock"),
+		ControlSocket: sp.SocketPath,
 	}
-	record(&m)
-	if err := manifest.Write(manifest.Path(dir), m); err != nil {
+	asked = &atomic.Int32{}
+	status := model.StatusResponse{SessionID: id, SocketPath: sp.SocketPath}
+	switch socket {
+	case answers:
+	case answersAsOther:
+		status.SessionID = "sess-somebody-else"
+	case answersForPath:
+		status.SocketPath = filepath.Join(sp.RuntimeDir, "elsewhere.sock")
+	case silent:
+		if err := os.WriteFile(sp.SocketPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case mute, missing:
+	case unnamed:
+		m.ControlSocket = ""
+	default:
+		t.Fatalf("unknown socket fixture %q", socket)
+	}
+	if strings.HasPrefix(socket, "answers") || socket == mute {
+		ln, err := net.Listen("unix", sp.SocketPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+			asked.Add(1)
+			if socket == mute {
+				<-r.Context().Done() // until the asker gives up
+				return
+			}
+			_ = json.NewEncoder(w).Encode(status)
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+	}
+	if record != nil {
+		record(&m)
+	}
+	if err := manifest.Write(manifest.Path(sp.RuntimeDir), m); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-	return dir
+	return sp.RuntimeDir, asked
 }
 
-func scanOne(t *testing.T, paths app.Paths) model.DiscoveredSession {
+func scanOne(t *testing.T, paths app.Paths) Session {
 	t.Helper()
 	sessions, err := Scan(paths)
 	if err != nil {
@@ -47,221 +135,134 @@ func scanOne(t *testing.T, paths app.Paths) model.DiscoveredSession {
 	return sessions[0]
 }
 
-// A pid that carries another process's identity was reused: the supervisor
-// it named has ended.
-func TestScanMarksPIDReuseAsStale(t *testing.T) {
-	tmp := t.TempDir()
-	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-	another, err := procidentity.Of(os.Getppid())
-	if err != nil {
-		t.Fatal(err)
+// One classification per session, from what can be observed about it: its
+// manifest, whether its supervisor's pid is still the recorded process, and
+// what answers at its control socket.
+//
+// A session whose control socket answers as that session is active, whatever
+// else is unknown: its own answer says it runs, even to an observer whose
+// process table does not hold its supervisor (a container, a guest system),
+// or reads it differently. Short of that answer, only a supervisor the
+// process table says has ended (its pid is gone, or names another process
+// now) makes a session reclaimable. Everything in between is a session that
+// can be neither used nor removed, with the reason why.
+func TestScanClassifiesEachSession(t *testing.T) {
+	self := os.Getpid()
+	exited := exitedPID(t)
+	mine := identityOf(t, self)
+	another := identityOf(t, os.Getppid())
+	identity := func(v string) func(*model.SessionManifest) {
+		return func(m *model.SessionManifest) { m.SupervisorIdentity = v }
 	}
-	writeSupervisor(t, paths, "sess-reused", os.Getpid(), func(m *model.SessionManifest) { m.SupervisorIdentity = another })
-	ds := scanOne(t, paths)
-	if !ds.Stale {
-		t.Fatalf("a supervisor pid with another process's identity should be stale")
-	}
-	if !strings.Contains(ds.Error, "pid reused") {
-		t.Fatalf("stale error = %q, want pid reused", ds.Error)
-	}
-}
+	token := func(m *model.SessionManifest) { m.SupervisorStartToken = legacyToken }
+	nothing := func(*model.SessionManifest) {}
 
-// What this observer cannot tell to be another process is not stale, and
-// Cleanup leaves it alone: the start token of a ccwrap up to 0.2.1 whose
-// text this process does not reproduce (it follows the recorder's locale and
-// timezone), and a record in a form it does not know. Calling those "pid
-// reused" removed the runtime dirs of running sessions.
-func TestScanLeavesASupervisorItCannotTellApart(t *testing.T) {
-	for name, record := range map[string]func(*model.SessionManifest){
-		"a start token in another environment's text": func(m *model.SessionManifest) {
-			m.SupervisorStartToken = "ps:Thu Jan 1 00:00:00 1970"
-		},
-		"a record in an unknown form": func(m *model.SessionManifest) {
-			m.SupervisorIdentity = "definitely-not-the-current-process"
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			tmp := t.TempDir()
-			paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-			dir := writeSupervisor(t, paths, "sess-uncertain", os.Getpid(), record)
-			if ds := scanOne(t, paths); ds.Stale {
-				t.Fatalf("a running supervisor was called stale: %q", ds.Error)
-			}
-			removed, err := Cleanup(paths)
-			if err != nil || len(removed) != 0 {
-				t.Fatalf("Cleanup() = %v, %v, want nothing removed", removed, err)
-			}
-			if _, err := os.Stat(dir); err != nil {
-				t.Fatalf("the running session's runtime was removed: %v", err)
-			}
-		})
-	}
-}
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		record func(*model.SessionManifest)
+		socket string
+		want   State
+		reason string // a part of Reason; "" for no reason at all
+	}{
+		{"its supervisor runs and answers", self, identity(mine), answers, Active, ""},
+		{"it answers, and its legacy start token reads differently here", self, token, answers, Active, ""},
+		{"it answers, and nothing was recorded for its supervisor", self, nothing, answers, Active, ""},
+		{"it answers, and no process here has its supervisor's pid", exited, identity(mine), answers, Active, ""},
+		{"it answers, and its supervisor's pid is another process here", self, identity(another), answers, Active, ""},
+		{"it answers, and its manifest names no supervisor", 0, nothing, answers, Active, ""},
 
-// A supervisor whose pid nobody holds has ended, whatever was recorded for
-// it and however this observer would read that.
-func TestScanMarksAnExitedSupervisorStaleWhateverWasRecorded(t *testing.T) {
-	// The test binary, asked to run no tests, exits at once.
-	exited := exec.Command(os.Args[0], "-test.run=^$")
-	if err := exited.Run(); err != nil {
-		t.Fatal(err)
-	}
-	for name, record := range map[string]func(*model.SessionManifest){
-		"an identity":      func(m *model.SessionManifest) { m.SupervisorIdentity = "definitely-not-the-current-process" },
-		"a start token":    func(m *model.SessionManifest) { m.SupervisorStartToken = "ps:Thu Jan 1 00:00:00 1970" },
-		"nothing recorded": func(*model.SessionManifest) {},
+		{"its supervisor exited", exited, identity(mine), missing, Reclaimable, "not running"},
+		{"its supervisor exited, a legacy start token recorded", exited, token, missing, Reclaimable, "not running"},
+		{"its supervisor exited, nothing recorded", exited, nothing, missing, Reclaimable, "not running"},
+		{"its supervisor exited and left its socket file", exited, identity(mine), silent, Reclaimable, "not running"},
+		{"its supervisor exited, another session answers on its socket", exited, identity(mine), answersAsOther, Reclaimable, "not running"},
+		{"its supervisor's pid names another process, nobody answers", self, identity(another), silent, Reclaimable, "another process"},
+
+		{"its supervisor runs, nobody answers", self, identity(mine), silent, ControlUnavailable, "did not answer"},
+		{"its supervisor runs, the question is never answered", self, identity(mine), mute, ControlUnavailable, "did not answer within 700ms"},
+		{"its supervisor runs, another session answers", self, identity(mine), answersAsOther, ControlUnavailable, "sess-somebody-else"},
+		{"its supervisor runs, the answer is for another socket", self, identity(mine), answersForPath, ControlUnavailable, "another path"},
+
+		{"its supervisor runs, the control socket is gone", self, identity(mine), missing, RuntimeMetadataMissing, "control socket"},
+		{"its supervisor runs, the manifest names no control socket", self, identity(mine), unnamed, RuntimeMetadataMissing, "control socket"},
+		{"the manifest names no supervisor, nobody answers", 0, nothing, silent, RuntimeMetadataMissing, "supervisor pid"},
+
+		{"a legacy start token reads differently here, nobody answers", self, token, silent, IdentityUncertain, "did not answer"},
+		{"a legacy start token reads differently here, the control socket is gone", self, token, missing, IdentityUncertain, "control socket"},
+		{"nothing recorded, another session answers", self, nothing, answersAsOther, IdentityUncertain, "sess-somebody-else"},
+		{"a record in a form this version does not know, nobody answers", self, identity("definitely-not-the-current-process"), silent, IdentityUncertain, "did not answer"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			tmp := t.TempDir()
-			paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-			writeSupervisor(t, paths, "sess-exited", exited.Process.Pid, record)
+		t.Run(tc.name, func(t *testing.T) {
+			paths := testutil.ShortAppPaths(t, "d.sock")
+			publish(t, paths, "sess-one", tc.pid, tc.socket, tc.record)
 			ds := scanOne(t, paths)
-			if !ds.Stale || !strings.Contains(ds.Error, "not running") {
-				t.Fatalf("Scan() = stale %v, %q; want stale, not running", ds.Stale, ds.Error)
+			if ds.State != tc.want {
+				t.Fatalf("State = %q (%s), want %q", ds.State, ds.Reason, tc.want)
+			}
+			if tc.reason == "" && ds.Reason != "" {
+				t.Fatalf("Reason = %q, want none", ds.Reason)
+			}
+			if !strings.Contains(ds.Reason, tc.reason) {
+				t.Fatalf("Reason = %q, want it to mention %q", ds.Reason, tc.reason)
+			}
+			// The reason is for a person: the placeholder URL a request to a
+			// unix socket carries tells them nothing.
+			if strings.Contains(ds.Reason, "http://") {
+				t.Fatalf("Reason = %q carries the request's placeholder URL", ds.Reason)
+			}
+			if ds.Manifest.SessionID != "sess-one" {
+				t.Fatalf("session id = %q", ds.Manifest.SessionID)
 			}
 		})
 	}
 }
 
-func TestCleanupWithEmptyManifestSessionIDDoesNotRemoveSessionsRoot(t *testing.T) {
-	tmp := t.TempDir()
-	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-	badID := "sess-empty"
-	badDir := paths.SessionDir(badID)
-	keepDir := paths.SessionDir("sess-keep")
-	if err := os.MkdirAll(keepDir, 0o700); err != nil {
-		t.Fatalf("create keep dir: %v", err)
-	}
-	m := model.SessionManifest{
-		SessionID:     "",
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-		State:         model.StateActive,
-		SupervisorPID: 0,
-		ControlSocket: filepath.Join(badDir, "control.sock"),
-	}
-	if err := manifest.Write(manifest.Path(badDir), m); err != nil {
-		t.Fatalf("write manifest: %v", err)
-	}
-
-	removed, err := Cleanup(paths)
-	if err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-	if len(removed) != 1 || removed[0] != badID {
-		t.Fatalf("Cleanup() removed = %#v, want [%s]", removed, badID)
-	}
-	if _, err := os.Stat(paths.SessionsDir()); err != nil {
-		t.Fatalf("sessions root should still exist: %v", err)
-	}
-	if _, err := os.Stat(keepDir); err != nil {
-		t.Fatalf("unrelated session dir should still exist: %v", err)
+// A manifest that does not say which session it is, says another one, or
+// cannot be read tells nothing about who owns the directory it lies in: the
+// session is listed under the directory's name with its metadata missing,
+// even when the pid in it has exited.
+func TestScanListsADamagedManifestUnderItsDirectory(t *testing.T) {
+	exited := exitedPID(t)
+	for name, damage := range map[string]struct {
+		record func(*model.SessionManifest)
+		raw    string
+		reason string
+	}{
+		"no session id":      {record: func(m *model.SessionManifest) { m.SessionID = "" }, reason: "no session id"},
+		"another session id": {record: func(m *model.SessionManifest) { m.SessionID = "sess-other" }, reason: `"sess-other" does not match directory "sess-dir"`},
+		"not JSON":           {raw: "{ truncated", reason: "manifest unreadable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			paths := testutil.ShortAppPaths(t, "d.sock")
+			dir, _ := publish(t, paths, "sess-dir", exited, missing, damage.record)
+			if damage.raw != "" {
+				if err := os.WriteFile(manifest.Path(dir), []byte(damage.raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ds := scanOne(t, paths)
+			if ds.State != RuntimeMetadataMissing || !strings.Contains(ds.Reason, damage.reason) {
+				t.Fatalf("Scan() = %q, %q; want %q mentioning %q", ds.State, ds.Reason, RuntimeMetadataMissing, damage.reason)
+			}
+			if ds.Manifest.SessionID != "sess-dir" {
+				t.Fatalf("session id = %q, want the directory's name", ds.Manifest.SessionID)
+			}
+		})
 	}
 }
 
-// TestCleanupSweepsBodiesDirOfDeadSession is the regression
-// guard: `ccwrap gc` (discovery.Cleanup) RemoveAll's the whole
-// <RuntimeDir>/sessions/<id> dir for a dead session, so the per-session
-// bodies/ subdir (<sessionRuntimeDir>/bodies/) is swept for free, while
-// a live session's bodies/ is untouched. Liveness is the real staleState
-// signal: no identity recorded + a live SupervisorPID ⇒ not stale.
-func TestCleanupSweepsBodiesDirOfDeadSession(t *testing.T) {
-	tmp := t.TempDir()
-	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-
-	deadID := "sess-dead"
-	deadDir := paths.SessionDir(deadID)
-	deadBodies := filepath.Join(deadDir, "bodies")
-	if err := os.MkdirAll(deadBodies, 0o700); err != nil {
-		t.Fatalf("create dead bodies dir: %v", err)
+// A session directory without a manifest file is not a published session: a
+// launch makes the directory before it publishes the manifest, so a scan
+// during a launch finds exactly that.
+func TestScanSkipsADirectoryWithoutAManifest(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "d.sock")
+	if err := os.MkdirAll(paths.SessionDir("sess-starting"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(deadBodies, "x.json"), []byte(`{"body":1}`), 0o600); err != nil {
-		t.Fatalf("write dead body file: %v", err)
-	}
-	deadManifest := model.SessionManifest{
-		SessionID:     deadID,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-		State:         model.StateActive,
-		SupervisorPID: 0, // invalid pid ⇒ staleState() reports dead
-		ControlSocket: filepath.Join(deadDir, "control.sock"),
-	}
-	if err := manifest.Write(manifest.Path(deadDir), deadManifest); err != nil {
-		t.Fatalf("write dead manifest: %v", err)
-	}
-
-	liveID := "sess-live"
-	liveDir := paths.SessionDir(liveID)
-	liveBodies := filepath.Join(liveDir, "bodies")
-	if err := os.MkdirAll(liveBodies, 0o700); err != nil {
-		t.Fatalf("create live bodies dir: %v", err)
-	}
-	liveBodyFile := filepath.Join(liveBodies, "y.json")
-	if err := os.WriteFile(liveBodyFile, []byte(`{"body":2}`), 0o600); err != nil {
-		t.Fatalf("write live body file: %v", err)
-	}
-	liveManifest := model.SessionManifest{
-		SessionID:     liveID,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-		State:         model.StateActive,
-		SupervisorPID: os.Getpid(), // nothing recorded + live pid ⇒ staleState() not stale
-		ControlSocket: filepath.Join(liveDir, "control.sock"),
-	}
-	if err := manifest.Write(manifest.Path(liveDir), liveManifest); err != nil {
-		t.Fatalf("write live manifest: %v", err)
-	}
-
-	removed, err := Cleanup(paths)
-	if err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-	if len(removed) != 1 || removed[0] != deadID {
-		t.Fatalf("Cleanup() removed = %#v, want [%s]", removed, deadID)
-	}
-	if _, err := os.Stat(deadBodies); !os.IsNotExist(err) {
-		t.Fatalf("dead session bodies/ must be swept, stat err = %v", err)
-	}
-	if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
-		t.Fatalf("dead session dir must be removed, stat err = %v", err)
-	}
-	if _, err := os.Stat(liveBodyFile); err != nil {
-		t.Fatalf("live session body file must be untouched: %v", err)
-	}
-}
-
-func TestScanMarksManifestSessionIDMismatchAsStale(t *testing.T) {
-	tmp := t.TempDir()
-	paths := app.Paths{RuntimeDir: filepath.Join(tmp, "run"), StateDir: filepath.Join(tmp, "state")}
-	dirID := "sess-dir"
-	sessionDir := paths.SessionDir(dirID)
-	m := model.SessionManifest{
-		SessionID:     "sess-other",
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-		State:         model.StateActive,
-		SupervisorPID: os.Getpid(),
-		ControlSocket: filepath.Join(sessionDir, "control.sock"),
-	}
-	if err := manifest.Write(manifest.Path(sessionDir), m); err != nil {
-		t.Fatalf("write manifest: %v", err)
-	}
-
 	sessions, err := Scan(paths)
-	if err != nil {
-		t.Fatalf("Scan() error = %v", err)
-	}
-	if len(sessions) != 1 {
-		t.Fatalf("Scan() sessions = %d, want 1", len(sessions))
-	}
-	if sessions[0].Manifest.SessionID != dirID {
-		t.Fatalf("discovered session id = %q, want directory id %q", sessions[0].Manifest.SessionID, dirID)
-	}
-	if !sessions[0].Stale {
-		t.Fatal("mismatched manifest should be stale")
-	}
-	if !strings.Contains(sessions[0].Error, "does not match directory") {
-		t.Fatalf("stale error = %q, want directory mismatch", sessions[0].Error)
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("Scan() = %v, %v; want no sessions", sessions, err)
 	}
 }
 
@@ -277,14 +278,17 @@ func TestScanRefusesRuntimeDirOthersCanWrite(t *testing.T) {
 	if _, err := Scan(paths); err == nil || !strings.Contains(err.Error(), "refusing runtime directory") {
 		t.Fatalf("Scan() error = %v, want a refusal", err)
 	}
+	if _, err := Find(paths, "any"); err == nil || !strings.Contains(err.Error(), "refusing runtime directory") {
+		t.Fatalf("Find() error = %v, want a refusal", err)
+	}
 }
 
 // Match takes a session's full ID or a prefix of exactly one session's ID,
 // so the 8-character IDs ccwrap prints can name a session.
 func TestMatch(t *testing.T) {
-	var sessions []model.DiscoveredSession
+	var sessions []Session
 	for _, id := range []string{"46613c6d8343c8ec", "4661aaaa00000000", "c24c23b73cf888f9", "beef", "beef0001"} {
-		sessions = append(sessions, model.DiscoveredSession{Manifest: model.SessionManifest{SessionID: id}})
+		sessions = append(sessions, Session{Manifest: model.SessionManifest{SessionID: id}})
 	}
 	for _, tc := range []struct{ id, want string }{
 		{"46613c6d8343c8ec", "46613c6d8343c8ec"},
@@ -304,6 +308,193 @@ func TestMatch(t *testing.T) {
 		}
 		if err != nil || got.Manifest.SessionID != tc.want {
 			t.Errorf("Match(%q) = %v, %v; want %s", tc.id, got, err, tc.want)
+		}
+	}
+}
+
+// Cleanup removes the runtime of a session whose supervisor has ended, with
+// everything in it, and of no other: not a session that answers, and not one
+// whose end it cannot prove, whether its supervisor is silent, cannot be told
+// apart, or is named by a manifest that is damaged.
+func TestCleanupRemovesOnlyReclaimableSessions(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "d.sock")
+	self := os.Getpid()
+	exited := exitedPID(t)
+	mine := func(m *model.SessionManifest) { m.SupervisorIdentity = identityOf(t, self) }
+
+	deadDir, _ := publish(t, paths, "sess-dead", exited, missing, mine)
+	deadBodies := filepath.Join(deadDir, "bodies")
+	if err := os.MkdirAll(deadBodies, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deadBodies, "x.json"), []byte(`{"body":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	kept := map[string]string{}
+	kept["sess-live"], _ = publish(t, paths, "sess-live", self, answers, mine)
+	// Its supervisor's pid is in no process table this observer can read,
+	// and the session answers for itself: it runs somewhere this one cannot see.
+	kept["sess-elsewhere"], _ = publish(t, paths, "sess-elsewhere", exited, answers, mine)
+	kept["sess-silent"], _ = publish(t, paths, "sess-silent", self, silent, mine)
+	kept["sess-uncertain"], _ = publish(t, paths, "sess-uncertain", self, missing, func(m *model.SessionManifest) { m.SupervisorStartToken = legacyToken })
+	kept["sess-unknown-form"], _ = publish(t, paths, "sess-unknown-form", self, missing, func(m *model.SessionManifest) { m.SupervisorIdentity = "definitely-not-the-current-process" })
+	kept["sess-no-socket"], _ = publish(t, paths, "sess-no-socket", self, missing, mine)
+	kept["sess-no-pid"], _ = publish(t, paths, "sess-no-pid", 0, missing, nil)
+	kept["sess-no-id"], _ = publish(t, paths, "sess-no-id", exited, missing, func(m *model.SessionManifest) { m.SessionID = "" })
+	kept["sess-wrong-id"], _ = publish(t, paths, "sess-wrong-id", exited, missing, func(m *model.SessionManifest) { m.SessionID = "sess-dead" })
+	kept["sess-garbled"], _ = publish(t, paths, "sess-garbled", exited, missing, nil)
+	if err := os.WriteFile(manifest.Path(kept["sess-garbled"]), []byte("{ truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveBody := filepath.Join(kept["sess-live"], "bodies", "y.json")
+	if err := os.MkdirAll(filepath.Dir(liveBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveBody, []byte(`{"body":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := Cleanup(paths)
+	if err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if len(removed) != 1 || removed[0] != "sess-dead" {
+		t.Fatalf("Cleanup() removed = %#v, want [sess-dead]", removed)
+	}
+	if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
+		t.Fatalf("the ended session's runtime must be removed with its bodies, stat err = %v", err)
+	}
+	for id, dir := range kept {
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("%s: its runtime was removed: %v", id, err)
+		}
+	}
+	if _, err := os.Stat(liveBody); err != nil {
+		t.Fatalf("the live session's body file must be untouched: %v", err)
+	}
+}
+
+// ccwrap status --json keeps the two fields scripts already read, derived
+// from the classification, next to the classification itself.
+func TestSessionJSONKeepsReachableAndStale(t *testing.T) {
+	for _, tc := range []struct {
+		session          Session
+		reachable, stale bool
+	}{
+		{Session{State: Active}, true, false},
+		{Session{State: Reclaimable, Reason: "supervisor not running"}, false, true},
+		{Session{State: ControlUnavailable, Reason: "control socket did not answer"}, false, false},
+		{Session{State: IdentityUncertain, Reason: "r"}, false, false},
+		{Session{State: RuntimeMetadataMissing, Reason: "r"}, false, false},
+	} {
+		tc.session.Manifest.SessionID = "sess-json"
+		raw, err := json.Marshal(tc.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Manifest  model.SessionManifest `json:"manifest"`
+			State     string                `json:"state"`
+			Reason    string                `json:"reason"`
+			Reachable *bool                 `json:"reachable"`
+			Stale     *bool                 `json:"stale"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Reachable == nil || got.Stale == nil {
+			t.Fatalf("%s: reachable and stale must both be present: %s", tc.session.State, raw)
+		}
+		if got.State != string(tc.session.State) || got.Reason != tc.session.Reason || *got.Reachable != tc.reachable || *got.Stale != tc.stale || got.Manifest.SessionID != "sess-json" {
+			t.Errorf("%s: JSON = %s", tc.session.State, raw)
+		}
+	}
+}
+
+// What the status line and the dashboard header count: the sessions that
+// answer, the ones that can be neither used nor removed, and what ended
+// sessions left behind.
+func TestCountGroupsSessionsTheWayTheyAreShown(t *testing.T) {
+	var sessions []Session
+	for _, s := range []State{Active, Active, ControlUnavailable, IdentityUncertain, RuntimeMetadataMissing, Reclaimable} {
+		sessions = append(sessions, Session{State: s})
+	}
+	tally := Count(sessions)
+	if tally != (Tally{Active: 2, Unreachable: 3, Leftover: 1}) {
+		t.Fatalf("Count() = %+v", tally)
+	}
+	if got := tally.String(); got != "2 active · 3 unreachable · 1 leftover" {
+		t.Fatalf("Tally = %q", got)
+	}
+	for state, want := range map[State]string{
+		Active: "active", Reclaimable: "leftover",
+		ControlUnavailable: "unreachable", IdentityUncertain: "unreachable", RuntimeMetadataMissing: "unreachable",
+	} {
+		if got := state.Label(); got != want {
+			t.Errorf("%q is shown as %q, want %q", state, got, want)
+		}
+	}
+}
+
+// Recheck looks at an active session again, for a caller about to do
+// something to it: the scan that called it active is a moment old. It goes
+// by the manifest it was given, and by the process table and the control
+// socket as they are now.
+func TestRecheckLooksAgainAtAnActiveSession(t *testing.T) {
+	self := os.Getpid()
+	mine := identityOf(t, self)
+	another := identityOf(t, os.Getppid())
+	for _, tc := range []struct {
+		name     string
+		identity string
+		socket   string
+		want     State
+	}{
+		{"still answering", mine, answers, Active},
+		{"nobody answers any more, and its supervisor's pid names another process", another, silent, Reclaimable},
+		{"its control socket is gone", mine, missing, RuntimeMetadataMissing},
+		{"nobody answers any more", mine, silent, ControlUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := testutil.ShortAppPaths(t, "d.sock")
+			dir, _ := publish(t, paths, "sess-one", self, tc.socket, func(m *model.SessionManifest) { m.SupervisorIdentity = tc.identity })
+			found := scanOne(t, paths)
+			found.State, found.Reason = Active, "" // what an earlier scan said
+			// The manifest in hand is what it goes by: the file is not read again.
+			if err := os.Remove(manifest.Path(dir)); err != nil {
+				t.Fatal(err)
+			}
+			if got := Recheck(found); got.State != tc.want {
+				t.Fatalf("Recheck() = %q (%s), want %q", got.State, got.Reason, tc.want)
+			}
+		})
+	}
+	// A session that was not active has nothing to confirm.
+	left := Session{State: Reclaimable, Reason: "supervisor pid 4242 is not running", Manifest: model.SessionManifest{SessionID: "sess-left"}}
+	if got := Recheck(left); got != left {
+		t.Fatalf("Recheck() changed a session that was not active: %+v", got)
+	}
+}
+
+// Err says why a session cannot be asked or told anything: it has ended, or
+// it is not answering.
+func TestSessionErr(t *testing.T) {
+	m := model.SessionManifest{SessionID: "sess-one"}
+	for _, tc := range []struct {
+		session Session
+		want    string
+	}{
+		{Session{Manifest: m, State: Active}, ""},
+		{Session{Manifest: m, State: Reclaimable, Reason: "supervisor pid 4242 is not running"}, "session sess-one has ended: supervisor pid 4242 is not running"},
+		{Session{Manifest: m, State: ControlUnavailable, Reason: "control socket did not answer"}, "session sess-one is not answering: control socket did not answer"},
+		{Session{Manifest: m, State: IdentityUncertain, Reason: "r"}, "session sess-one is not answering: r"},
+		{Session{Manifest: m, State: RuntimeMetadataMissing, Reason: "r"}, "session sess-one is not answering: r"},
+		{Session{Manifest: m}, "session sess-one is not answering"},
+	} {
+		err := tc.session.Err()
+		if (err == nil) != (tc.want == "") || (err != nil && err.Error() != tc.want) {
+			t.Errorf("%q: Err() = %v, want %q", tc.session.State, err, tc.want)
 		}
 	}
 }
