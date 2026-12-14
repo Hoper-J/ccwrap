@@ -196,7 +196,12 @@ func claudeSideClient(t *testing.T, caBundle string, sess *model.Session) (send 
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT: %v %v", resp, err)
 	}
-	conn := tls.Client(raw, &tls.Config{ServerName: "api.anthropic.com", RootCAs: mitmPool, NextProtos: []string{"http/1.1"}})
+	// The key-exchange groups are the ones Claude Code's own hello offers.
+	// ccwrap replays this hello upstream and can finish the exchange only in
+	// a group its TLS library implements, while crypto/tls's defaults gain
+	// groups from one Go release to the next.
+	conn := tls.Client(raw, &tls.Config{ServerName: "api.anthropic.com", RootCAs: mitmPool, NextProtos: []string{"http/1.1"},
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}})
 	if err := conn.Handshake(); err != nil {
 		t.Fatal(err)
 	}
