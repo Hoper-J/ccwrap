@@ -61,6 +61,28 @@ func TestUpstreamFailureMasksEchoedKeys(t *testing.T) {
 	}
 }
 
+func TestEncryptedHistoryHint(t *testing.T) {
+	t.Setenv("CCWRAP_STRIP_THINKING_SIGNATURES", "")
+	body := []byte(`{"error":{"type":"invalid_request_error","message":"The encrypted content could not be decrypted."}}`)
+	fc := failureContext{status: 400, model: "claude-opus-5-5", upstreamModel: "gpt-6"}
+	if f := upstreamFailure(fc, body, false, false); !strings.Contains(f.Hint, "CCWRAP_STRIP_THINKING_SIGNATURES=1") {
+		t.Fatalf("missing recovery hint: %q", f.Hint)
+	}
+	for _, c := range []failureContext{
+		{status: 400, model: "claude-opus-5-5", upstreamModel: "claude-sonnet-5-5"},
+		{status: 400, model: "gpt-6", upstreamModel: "gpt-6"},
+		{status: 400, firstParty: true, model: "claude-opus-5-5", upstreamModel: "gpt-6"},
+	} {
+		if f := upstreamFailure(c, body, false, false); f.Hint != "" {
+			t.Fatalf("unexpected hint: %q", f.Hint)
+		}
+	}
+	t.Setenv("CCWRAP_STRIP_THINKING_SIGNATURES", "1")
+	if f := upstreamFailure(fc, body, false, false); strings.Contains(f.Hint, "CCWRAP_STRIP_THINKING_SIGNATURES=1") {
+		t.Fatalf("already enabled: %q", f.Hint)
+	}
+}
+
 func TestFailureHint(t *testing.T) {
 	unmapped := failureContext{status: 404, unmapped: true, model: "claude-fable-5-1", profile: "gw", aliasTarget: "gpt-6"}
 	if got := failureHint(unmapped, &model.RequestFailure{}); !strings.Contains(got, testutil.ShellQuotes("ccwrap profile edit gw --model-alias 'claude-fable-5-1=gpt-6'")) || !strings.Contains(got, testutil.ShellQuotes("'*=gpt-6'")) {

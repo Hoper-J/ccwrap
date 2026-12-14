@@ -406,6 +406,16 @@ ccwrap 不会把每个 `api.anthropic.com` 请求都改写到网关。只有实�
 
 设 `CCWRAP_KEEP_CLAUDE_METADATA=1` 可关闭以上行为。
 
+### 换模型续聊时报加密内容无法解密？
+
+有些网关会把历史里的 `thinking.signature` 当成自己的加密推理内容。如果换了上游后收到 HTTP 400，提示 `encrypted content` 无法解密，可以新开对话，或者在续聊时临时设置 `CCWRAP_STRIP_THINKING_SIGNATURES=1`。比如：
+
+```bash
+CCWRAP_STRIP_THINKING_SIGNATURES=1 ccwrap --profile gateway -- --resume
+```
+
+只在 `claude-*` 映射到非 `claude-*` 模型时生效，只去掉发给网关的历史 assistant 思考块里的 `signature`，不改本地记录，也不删思考摘要、`redacted_thinking` 或工具结果。这个开关会影响本次启动中所有符合条件的请求，包括有效签名，可能让模型丢失推理状态，正常使用时不用开。
+
 Web UI 中 body 被捕获时会并排切换的视图：**received**（Claude Code 发出）和 **forwarded**（上游实际收到的）。
 
 ### Q：为什么需要裁剪？
@@ -592,6 +602,7 @@ Claude Code 里跑的命令（Bash 工具、`!` 命令、hook）会继承上面�
 | `CCWRAP_LOCAL_PEER_CHECK=0` | ⚠ 关掉会话端口和 ccwrap ui 的本机用户检查（默认只接受与 ccwrap 同 uid 的进程和 root）。只有隧道/反代以其他非 root 用户运行时才需要 |
 | `CCWRAP_QUIET=1` | 把启动横幅收成一行（同 `--quiet`）。默认关 |
 | `CCWRAP_KEEP_CLAUDE_METADATA=1` | 关闭非 claude-* 上游的 Claude Code 系统提示词裁剪，以及对话中途提醒的关闭 |
+| `CCWRAP_STRIP_THINKING_SIGNATURES=1` | 从 `claude-*` 映射到非 `claude-*` 模型时，去掉历史思考签名。仅在网关无法解密时使用，默认关 |
 | `CCWRAP_UNMASK_CREDENTIALS=1` | ⚠ 关闭检查器里 header + body 凭据打码。ccwrap 会往 stderr 打警告 |
 | `CCWRAP_TZ` | 注入到 Claude Code 的时区（同 `--timezone`）。`--timezone` 优先 |
 | `CCWRAP_NO_TZ_PROMPT=1` | 只关掉首次时区提示（保留 profiles 迁移提示）|

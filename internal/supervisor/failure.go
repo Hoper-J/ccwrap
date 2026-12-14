@@ -135,6 +135,12 @@ func failureHint(fc failureContext, f *model.RequestFailure) string {
 	case model.IssueRateLimited:
 		return "rate limited by the upstream — Claude Code retries on its own"
 	}
+	if fc.status == http.StatusBadRequest && !fc.firstParty {
+		msg := strings.ToLower(f.Message)
+		if strings.Contains(msg, "encrypted content") && strings.Contains(msg, "decrypt") {
+			return modelalias.ThinkingSignatureHint(fc.model, fc.upstreamModel)
+		}
+	}
 	switch status := fc.status; {
 	case status == http.StatusBadRequest && mentionsMaxTokens(f.Message):
 		if limit := maxTokensLimit(f.Message); limit > 0 {
