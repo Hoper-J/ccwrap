@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Hoper-J/ccwrap/internal/app"
-	"github.com/Hoper-J/ccwrap/internal/control"
 	"github.com/Hoper-J/ccwrap/internal/discovery"
 	"github.com/Hoper-J/ccwrap/internal/modelalias"
 	"github.com/Hoper-J/ccwrap/internal/profiles"
@@ -484,13 +483,12 @@ func parseRmArgs(args []string) (rmOpts, error) {
 }
 
 // sessionLooker enumerates session IDs currently using profileName.
-// Production impl uses discovery.Scan + control.GetSession; tests
+// Production impl uses discovery.Scan + discovery.Ask; tests
 // pass a fake. Empty slice (or nil) means none found.
 type sessionLooker func(ctx context.Context, paths app.Paths, profileName string) []string
 
-// defaultSessionLooker mirrors the pattern in cmd/ccwrap/profile.go:
-// discovery.Scan all reachable sessions, query each via control.GetSession,
-// return IDs whose ActiveProfileName matches.
+// defaultSessionLooker scans the sessions, asks each active one for its
+// state, and returns the IDs whose ActiveProfileName matches.
 func defaultSessionLooker(ctx context.Context, paths app.Paths, profileName string) []string {
 	discovered, err := discovery.Scan(paths)
 	if err != nil {
@@ -498,14 +496,9 @@ func defaultSessionLooker(ctx context.Context, paths app.Paths, profileName stri
 	}
 	var hits []string
 	for _, ds := range discovered {
-		if ds.State != discovery.Active {
-			continue
-		}
-		client := control.NewClient(ds.Manifest.ControlSocket)
-		subCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		sess, err := client.GetSession(subCtx, ds.Manifest.SessionID)
-		cancel()
-		if err != nil || sess == nil {
+		// Ask leaves a session that is not active alone.
+		sess, err := discovery.Ask(ctx, ds)
+		if err != nil {
 			continue
 		}
 		if strings.TrimSpace(sess.ActiveProfileName) == profileName {

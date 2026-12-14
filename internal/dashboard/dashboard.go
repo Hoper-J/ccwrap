@@ -331,16 +331,14 @@ func collectSnapshot(paths app.Paths, sessionFilter string) (snapshot, error) {
 	snap.hasCurrent = true
 	snap.current = *current
 
-	client := control.NewClient(current.Manifest.ControlSocket)
-	sess, err := getSessionWithTimeout(client, current.Manifest.SessionID, 3*time.Second)
-	if err != nil || sess == nil {
+	sess, err := discovery.Ask(context.Background(), *current)
+	if err != nil {
 		snap.controlUnavailable = true
-		if err != nil {
-			snap.refreshError = err.Error()
-		}
+		snap.refreshError = err.Error()
 		return snap, nil
 	}
 	snap.session = sess
+	client := control.NewClient(current.Manifest.ControlSocket)
 	var errs []string
 	if reqs, reqErr := getRequestsWithTimeout(client, sess.ID, 1500*time.Millisecond); reqErr != nil {
 		errs = append(errs, "requests: "+reqErr.Error())
@@ -363,12 +361,6 @@ func collectSnapshot(paths app.Paths, sessionFilter string) (snapshot, error) {
 		snap.refreshError = fmt.Sprintf("%d refreshes failed: %s", len(errs), strings.Join(errs, "; "))
 	}
 	return snap, nil
-}
-
-func getSessionWithTimeout(client *control.Client, sessionID string, timeout time.Duration) (*model.Session, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return client.GetSession(ctx, sessionID)
 }
 
 func getRequestsWithTimeout(client *control.Client, sessionID string, timeout time.Duration) ([]model.RequestRecord, error) {

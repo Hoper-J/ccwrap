@@ -311,43 +311,100 @@ func (s Session) Err() error {
 	return fmt.Errorf("session %s %s: %s", s.Manifest.SessionID, what, s.Reason)
 }
 
-// Find scans the sessions and returns the one sessionID names (see Match).
+// askTimeout is how long a supervisor has to answer for its session.
+const askTimeout = 2 * time.Second
+
+// Ask gets an Active session's state from its supervisor, within askTimeout
+// or ctx's deadline, whichever comes first. A supervisor that does not know
+// the session by its ID is asked for the session it has. A session that is
+// not Active is not asked: the error is s.Err().
+func Ask(ctx context.Context, s Session) (*model.Session, error) {
+	if err := s.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, askTimeout)
+	defer cancel()
+	client := control.NewClient(s.Manifest.ControlSocket)
+	sess, err := client.GetSession(ctx, s.Manifest.SessionID)
+	if err == nil {
+		return sess, nil
+	}
+	if list, listErr := client.ListSessions(ctx); listErr == nil && len(list) > 0 {
+		return &list[0], nil
+	}
+	return nil, err
+}
+
+// Find classifies the one session sessionID names (see Match). It asks no
+// other session's supervisor anything.
 func Find(paths app.Paths, sessionID string) (*Session, error) {
-	sessions, err := Scan(paths)
+	dirs, err := sessionDirs(paths)
 	if err != nil {
 		return nil, err
 	}
-	return Match(sessions, sessionID)
+	// A published session is listed under its directory's name, so the
+	// directories that hold a manifest are the IDs to choose among.
+	var ids []string
+	for _, id := range dirs {
+		if _, err := os.Stat(manifest.Path(paths.SessionDir(id))); !errors.Is(err, fs.ErrNotExist) {
+			ids = append(ids, id)
+		}
+	}
+	i, err := matchID(ids, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	s, settled, ok := published(paths, ids[i])
+	if !ok {
+		// Its manifest went away since the listing: the session ended.
+		return nil, fmt.Errorf("session %s not found", sessionID)
+	}
+	if !settled {
+		s = classify(s.Manifest)
+	}
+	return &s, nil
 }
 
 // Match returns the session id names: the one with that ID, else the only
 // one whose ID starts with it, so the 8-character IDs ccwrap prints work.
 func Match(sessions []Session, id string) (*Session, error) {
-	if id == "" {
-		return nil, errors.New("no session ID given")
-	}
-	var hits []*Session
+	ids := make([]string, len(sessions))
 	for i := range sessions {
-		sid := sessions[i].Manifest.SessionID
+		ids[i] = sessions[i].Manifest.SessionID
+	}
+	i, err := matchID(ids, id)
+	if err != nil {
+		return nil, err
+	}
+	return &sessions[i], nil
+}
+
+// matchID returns the index in ids of the one id names.
+func matchID(ids []string, id string) (int, error) {
+	if id == "" {
+		return 0, errors.New("no session ID given")
+	}
+	var hits []int
+	for i, sid := range ids {
 		if sid == id {
-			return &sessions[i], nil
+			return i, nil
 		}
 		if strings.HasPrefix(sid, id) {
-			hits = append(hits, &sessions[i])
+			hits = append(hits, i)
 		}
 	}
 	switch len(hits) {
 	case 0:
-		return nil, fmt.Errorf("session %s not found", id)
+		return 0, fmt.Errorf("session %s not found", id)
 	case 1:
 		return hits[0], nil
 	}
-	ids := make([]string, len(hits))
-	for i, ds := range hits {
-		ids[i] = ds.Manifest.SessionID
+	names := make([]string, len(hits))
+	for n, i := range hits {
+		names[n] = ids[i]
 	}
-	sort.Strings(ids)
-	return nil, fmt.Errorf("%q matches several sessions (%s); use a longer session ID", id, strings.Join(ids, ", "))
+	sort.Strings(names)
+	return 0, fmt.Errorf("%q matches several sessions (%s); use a longer session ID", id, strings.Join(names, ", "))
 }
 
 // Cleanup removes the runtime of every reclaimable session and returns their

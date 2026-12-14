@@ -240,10 +240,7 @@ func verifyStopTarget(ds discovery.Session) error {
 	if ds.State != discovery.Active {
 		return stopRefusal(ds)
 	}
-	client := control.NewClient(ds.Manifest.ControlSocket)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	sess, err := client.GetSession(ctx, ds.Manifest.SessionID)
+	sess, err := discovery.Ask(context.Background(), ds)
 	if err != nil {
 		return fmt.Errorf("session %s identity verification failed: %w", ds.Manifest.SessionID, err)
 	}
@@ -316,18 +313,7 @@ func fetchSnapshot(ds discovery.Session) (*model.Session, error) {
 			ModelAliasFingerprint:              ds.Manifest.ModelAliasFingerprint,
 		}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	client := control.NewClient(ds.Manifest.ControlSocket)
-	sess, err := client.GetSession(ctx, ds.Manifest.SessionID)
-	if err == nil {
-		return sess, nil
-	}
-	list, err2 := client.ListSessions(ctx)
-	if err2 == nil && len(list) > 0 {
-		return &list[0], nil
-	}
-	return nil, err
+	return discovery.Ask(context.Background(), ds)
 }
 
 func printStatus(discovered []discovery.Session, sessions []*model.Session) {

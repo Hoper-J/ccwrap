@@ -233,10 +233,7 @@ func profileStatus(paths app.Paths, sessionID string) int {
 		fmt.Fprintf(os.Stderr, "ccwrap profile status: %v\n", err)
 		return 1
 	}
-	client := control.NewClient(ds.Manifest.ControlSocket)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	sess, err := client.GetSession(ctx, ds.Manifest.SessionID)
+	sess, err := discovery.Ask(context.Background(), *ds)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ccwrap profile status: %v\n", err)
 		return 1
@@ -419,11 +416,8 @@ func lookupActiveProfileNameVia(ds *discovery.Session) (string, bool) {
 	if ds == nil {
 		return "", false
 	}
-	client := control.NewClient(ds.Manifest.ControlSocket)
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer cancel()
-	sess, err := client.GetSession(ctx, ds.Manifest.SessionID)
-	if err != nil || sess == nil {
+	sess, err := discovery.Ask(context.Background(), *ds)
+	if err != nil {
 		return "", false
 	}
 	return strings.TrimSpace(sess.ActiveProfileName), true

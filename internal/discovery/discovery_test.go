@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -496,5 +497,128 @@ func TestSessionErr(t *testing.T) {
 		if (err == nil) != (tc.want == "") || (err != nil && err.Error() != tc.want) {
 			t.Errorf("%q: Err() = %v, want %q", tc.session.State, err, tc.want)
 		}
+	}
+}
+
+// Find classifies the one session it is asked for, by its ID or the start of
+// it, and asks no other session's supervisor anything.
+func TestFindAsksOnlyTheSessionItNames(t *testing.T) {
+	paths := testutil.ShortAppPaths(t, "d.sock")
+	mine := func(m *model.SessionManifest) { m.SupervisorIdentity = identityOf(t, os.Getpid()) }
+	_, askedA := publish(t, paths, "aaaa1111", os.Getpid(), answers, mine)
+	_, askedB := publish(t, paths, "bbbb2222", os.Getpid(), answers, mine)
+	publish(t, paths, "bbbb3333", exitedPID(t), missing, mine)
+	// A directory without a manifest is no more a session to Find than to Scan.
+	if err := os.MkdirAll(paths.SessionDir("dddd4444"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ds, err := Find(paths, "aaaa")
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+	if ds.Manifest.SessionID != "aaaa1111" || ds.State != Active {
+		t.Fatalf("Find() = %s, %q; want aaaa1111, active", ds.Manifest.SessionID, ds.State)
+	}
+	if askedA.Load() != 1 || askedB.Load() != 0 {
+		t.Fatalf("asked aaaa1111 %d times and bbbb2222 %d times; want 1 and 0", askedA.Load(), askedB.Load())
+	}
+	if ds, err := Find(paths, "bbbb3333"); err != nil || ds.State != Reclaimable {
+		t.Fatalf("Find(an ended session) = %+v, %v; want it found, reclaimable", ds, err)
+	}
+	for id, want := range map[string]string{
+		"cccc": "session cccc not found",
+		"dddd": "session dddd not found",
+		"bbbb": `"bbbb" matches several sessions (bbbb2222, bbbb3333)`,
+		"":     "no session ID given",
+	} {
+		if _, err := Find(paths, id); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Find(%q) error = %v, want %q", id, err, want)
+		}
+	}
+	if askedB.Load() != 0 {
+		t.Fatalf("bbbb2222 was asked %d times by lookups that did not name it", askedB.Load())
+	}
+}
+
+// supervisorAt serves handlers on a control socket and returns its path.
+func supervisorAt(t *testing.T, handlers map[string]http.HandlerFunc) string {
+	t.Helper()
+	sock := testutil.ShortAppPaths(t, "a.sock").SocketPath
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	for pattern, handler := range handlers {
+		mux.HandleFunc(pattern, handler)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock
+}
+
+// Ask gets a session's state from its supervisor.
+func TestAskReturnsWhatTheSupervisorSays(t *testing.T) {
+	active := func(sock string) Session {
+		return Session{State: Active, Manifest: model.SessionManifest{SessionID: "sess-one", ControlSocket: sock}}
+	}
+
+	sock := supervisorAt(t, map[string]http.HandlerFunc{
+		"GET /v1/sessions/sess-one": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(model.Session{ID: "sess-one", ProjectDir: "/work/app"})
+		},
+	})
+	sess, err := Ask(context.Background(), active(sock))
+	if err != nil || sess.ID != "sess-one" || sess.ProjectDir != "/work/app" {
+		t.Fatalf("Ask() = %+v, %v", sess, err)
+	}
+
+	// A supervisor that does not know the session by this ID is asked for
+	// the session it has.
+	sock = supervisorAt(t, map[string]http.HandlerFunc{
+		"GET /v1/sessions": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(model.SessionsResponse{Sessions: []model.Session{{ID: "sess-own-name", ProjectDir: "/work/app"}}})
+		},
+	})
+	sess, err = Ask(context.Background(), active(sock))
+	if err != nil || sess.ID != "sess-own-name" {
+		t.Fatalf("Ask() of a supervisor that lists its session = %+v, %v", sess, err)
+	}
+
+	// The caller's deadline bounds the wait for a supervisor that is slow.
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	sock = supervisorAt(t, map[string]http.HandlerFunc{
+		"/": func(w http.ResponseWriter, r *http.Request) { <-release },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if sess, err := Ask(ctx, active(sock)); err == nil {
+		t.Fatalf("Ask() of a supervisor that never answers = %+v", sess)
+	}
+	if waited := time.Since(began); waited > time.Second {
+		t.Fatalf("Ask() waited %v past a 50ms deadline", waited)
+	}
+}
+
+// A session that is not active is not asked: Ask says why instead.
+func TestAskLeavesASessionThatIsNotActiveAlone(t *testing.T) {
+	var asked atomic.Int32
+	sock := supervisorAt(t, map[string]http.HandlerFunc{
+		"/": func(w http.ResponseWriter, r *http.Request) { asked.Add(1) },
+	})
+	silent := Session{
+		State: ControlUnavailable, Reason: "control socket did not answer",
+		Manifest: model.SessionManifest{SessionID: "sess-one", ControlSocket: sock},
+	}
+	sess, err := Ask(context.Background(), silent)
+	if sess != nil || err == nil || err.Error() != "session sess-one is not answering: control socket did not answer" {
+		t.Fatalf("Ask() = %+v, %v", sess, err)
+	}
+	if asked.Load() != 0 {
+		t.Fatalf("the supervisor was asked %d times", asked.Load())
 	}
 }
