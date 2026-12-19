@@ -406,6 +406,16 @@ In the same case ccwrap also sets `CLAUDE_CODE_TOASTY_THIMBLE=0` and `CLAUDE_COD
 
 Set `CCWRAP_KEEP_CLAUDE_METADATA=1` to turn all of this off.
 
+### Can't decrypt content after switching models?
+
+Some gateways interpret `thinking.signature` in the history as their own encrypted reasoning. If switching upstreams results in HTTP 400 saying the `encrypted content` couldn't be decrypted, start a fresh conversation or set `CCWRAP_STRIP_THINKING_SIGNATURES=1` just for the launch that resumes it:
+
+```bash
+CCWRAP_STRIP_THINKING_SIGNATURES=1 ccwrap --profile gateway -- --resume
+```
+
+This only applies when a `claude-*` model is aliased to a non-`claude-*` model. It removes only `signature` from prior assistant thinking blocks on the way to the gateway. Local history, reasoning summaries, `redacted_thinking` and tool results stay intact. Leave it off normally: it strips even valid signatures on every eligible request in this launch, which can interrupt reasoning between calls.
+
 In the web UI, when a body is captured the drawer offers a side-by-side toggle: **received** (what Claude Code sent) and **forwarded** (what the upstream actually receives).
 
 ### Q: why is stripping needed?
@@ -592,6 +602,7 @@ User-facing:
 | `CCWRAP_LOCAL_PEER_CHECK=0` | ⚠ Turn off the local-user check on session ports and ccwrap ui (by default only processes running as ccwrap's own uid, and root, may connect). Only needed when a tunnel / reverse proxy runs as another non-root user. |
 | `CCWRAP_QUIET=1` | Collapse the launch banner to one line (= `--quiet`). Default off. |
 | `CCWRAP_KEEP_CLAUDE_METADATA=1` | Disable Claude Code system-prompt stripping and the mid-conversation reminder switch-off on non-claude-* upstreams. |
+| `CCWRAP_STRIP_THINKING_SIGNATURES=1` | Omit prior thinking signatures when aliasing `claude-*` to a non-`claude-*` model. Only for gateway decryption errors; off by default. |
 | `CCWRAP_UNMASK_CREDENTIALS=1` | ⚠ Disable header + body credential redaction in the inspector. ccwrap prints a stderr warning. |
 | `CCWRAP_TZ` | Timezone injected into Claude Code (= `--timezone`). `--timezone` wins. |
 | `CCWRAP_NO_TZ_PROMPT=1` | Suppress only the first-run timezone prompt (keeps the profiles-migration prompt). |

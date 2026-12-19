@@ -593,8 +593,10 @@ func (c Config) StripsClaudeCodeExtras() bool {
 	return false
 }
 
-func keepClaudeMetadata() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(envKeepClaudeMetadata)))
+func keepClaudeMetadata() bool { return envEnabled(envKeepClaudeMetadata) }
+
+func envEnabled(key string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	return v == "1" || v == "true" || v == "yes"
 }
 
@@ -689,6 +691,9 @@ func RewriteJSONRequestBody(path string, body []byte, cfg Config) ([]byte, *Cont
 	// only ever appears on the single-message path.
 	if !isClaudeModel(provider) && !keepClaudeMetadata() {
 		stripClaudeCodeSystemBlocks(obj)
+	}
+	if canStripThinkingSignatures(logical, provider) && envEnabled(stripThinkingSignaturesEnv) {
+		stripThinkingSignatures(obj)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
